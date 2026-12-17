@@ -1,0 +1,54 @@
+{
+  "name": "dsh-ptc-optimizer",
+  "version": "0.18.0",
+  "description": "Repairs and explains failing PTC tool calls and programs before they cost another round trip.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "README.zh.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "ptc",
+    "bundle"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/python-rust/dsh-ptc-optimizer.git"
+  },
+  "homepage": "https://github.com/python-rust/dsh-ptc-optimizer#readme",
+  "bugs": {
+    "url": "https://github.com/python-rust/dsh-ptc-optimizer/issues"
+  },
+  "scripts": {
+    "test": "node --test test/",
+    "scan-errors": "node tools/scan-ptc-errors.mjs"
+  },
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "^0.3.0-rc.4"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "manifestVersion": 1
+  }
+}

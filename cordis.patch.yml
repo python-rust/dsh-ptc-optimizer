@@ -1,0 +1,10 @@
+# Mounts the guard as its own Loader entry. Both capabilities can be switched
+# off independently from a profile patch, for example:
+#
+#   - id: ptc-optimizer
+#     config:
+#       tools: [bash, run_code]
+#       ptcNoArgs: false
+- insert:
+    - id: ptc-optimizer
+      name: dsh-ptc-optimizer

@@ -1,0 +1,6 @@
+node_modules/
+.DS_Store
+*.tgz
+npm-debug.log*
+# Local failure-signature baseline generated from DSH session logs.
+tools/ptc-error-baseline.json

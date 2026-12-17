@@ -1,0 +1,185 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { classify, representativeLine, signature } from '../tools/scan-ptc-errors.mjs';
+
+describe('representativeLine', () => {
+  it('uses the cause line of a file-backed syntax error', () => {
+    const text = [
+      'Error: code run failed (exception): /w/.ptc-repl-53.js:1',
+      'import { readFileSync } from "node:fs";',
+      '^',
+      '',
+      "SyntaxError: 'import' and 'export' may appear only with 'sourceType: module'",
+    ].join('\n');
+    // The frame alone would collapse every such failure into one signature.
+    assert.equal(representativeLine(text), "SyntaxError: 'import' and 'export' may appear only with 'sourceType: module'");
+  });
+
+  it('keeps an ordinary failure line as it is', () => {
+    assert.equal(representativeLine('code run failed: runtime.resolve is not a function'), 'code run failed: runtime.resolve is not a function');
+    assert.equal(representativeLine("SyntaxError: Expected a semicolon"), 'SyntaxError: Expected a semicolon');
+  });
+
+  it('falls back to the frame when the cause is missing', () => {
+    const text = 'code run failed (exception): /w/.ptc-repl-7.js:2:140';
+    assert.equal(representativeLine(text), 'code run failed (exception): /w/.ptc-repl-7.js:2:140');
+  });
+});
+
+describe('signature', () => {
+  it('replaces a replay path so two runs share one signature', () => {
+    assert.equal(
+      signature('code run failed (exception): /a/b/.ptc-repl-19.js:1\nconst x = ;'),
+      signature('code run failed (exception): /a/b/.ptc-repl-20.js:1\nconst x = ;'),
+    );
+  });
+
+  it('keeps a short quoted name, which is what tells two schema errors apart', () => {
+    const one = signature('invalid arguments: missing required property "pattern"');
+    const two = signature('invalid arguments: missing required property "command"');
+    assert.notEqual(one, two);
+  });
+
+  it('normalises long quotes, uuids and long numbers', () => {
+    const text = 'cannot read "' + 'x'.repeat(60) + '": not found at 1234 for 550e8400-e29b-41d4-a716-446655440000';
+    const key = signature(text);
+    assert.match(key, /"…"/);
+    assert.match(key, /<n>/);
+    assert.match(key, /<id>/);
+  });
+
+  it('collapses the guessed project name in the memory server closed-set refusal', () => {
+    const one = signature('Error executing tool recall: project "example-a" 不在已登记的项目里（project 是闭集，不能自己造）。可用项目：example-a、example-b。不确定就调 list_projects；确实需要新项目，让管理员在后台登记。');
+    const two = signature('Error executing tool recall: project "example-project" 不在已登记的项目里（project 是闭集，不能自己造）。可用项目：example-a、example-b。project 可以传单个项目名或项目名数组；不确定就调 list_projects；确实需要新项目，让管理员在后台登记。');
+    assert.equal(one, two);
+    assert.equal(one, 'Error executing tool recall: project <project> 不在已登记的项目里');
+  });
+
+  it('collapses the multiline string a TypeError quotes, which is program text', () => {
+    const one = signature('Error: code run failed (exception): TypeError: "# doc A\nmore');
+    const two = signature('Error: code run failed (exception): TypeError: "# doc B\nother');
+    assert.equal(one, 'Error: code run failed (exception): TypeError: "…');
+    assert.equal(one, two);
+  });
+});
+
+describe('classify', () => {
+  it('says nothing is known about a signature no rule covers', () => {
+    assert.equal(classify('result | Error: something nobody has seen').status, 'open');
+  });
+
+  it('marks a covered shape as handled with its mechanism', () => {
+    const verdict = classify('result | Error: cannot read "x.ts": not found');
+    assert.equal(verdict.status, 'handled');
+    assert.ok(verdict.note.length > 10);
+  });
+
+  it('marks a shape that must not be repaired as ignored, with a reason', () => {
+   const verdict = classify('result | Error: tool call aborted');
+   assert.equal(verdict.status, 'ignore');
+   assert.ok(verdict.note.length > 10, 'an ignore without a reason is a decision nobody can review');
+  });
+
+  it('marks a string tagged with a template as handled, because the hint explains it', () => {
+    const verdict = classify('result | Error: code run failed (exception): TypeError: "…');
+    assert.equal(verdict.status, 'handled');
+    assert.match(verdict.note, /template/);
+  });
+
+  it('ignores an error the program threw itself', () => {
+    for (const text of [
+      'result | Error: code run failed (exception): Error: cut markers not found: a / b',
+      'result | Error: code run failed (exception): Error: markers not found -1 -1',
+    ]) {
+      const verdict = classify(text);
+      assert.equal(verdict.status, 'ignore');
+      assert.match(verdict.note, /marker/);
+    }
+  });
+
+  it('marks a read of a directory as handled, because the result lists it', () => {
+    for (const key of [
+      'subcall | Error: cannot read "/repo/..": not a regular file',
+      'result | Error: code run failed (exception): ToolCallError: cannot read "/repo/..": not a regular file',
+    ]) {
+      const verdict = classify(key);
+      assert.equal(verdict.status, 'handled');
+      assert.match(verdict.note, /directory/);
+    }
+  });
+
+  it('ignores a codegraph store whose format version does not match its reader', () => {
+    const verdict = classify('subcall | Error: the code graph at "/repo/.codegraph/codegraph.db" is format version 17; this store reads version 4');
+    assert.equal(verdict.status, 'ignore');
+    assert.match(verdict.note, /codegraph/);
+  });
+
+  it('marks a grep pattern with a newline escape as handled, because the result explains the missing mode', () => {
+    const verdict = classify('subcall | Error: grep search failed (exit 2): rg: the literal "\\n" is not allowed in a regex');
+    assert.equal(verdict.status, 'handled');
+    assert.match(verdict.note, /multiline/);
+  });
+
+  it('marks a bash spawn ENOENT as handled, because the missing workdir is named', () => {
+    for (const key of [
+      'subcall | Error: cannot start "bash": the program or the working directory does not exist (spawn bash ENOENT)',
+      'result | Error: code run failed (exception): ToolCallError: cannot start "bash": the program or the working directory does not exist (spawn bash ENOENT)',
+    ]) {
+      const verdict = classify(key);
+      assert.equal(verdict.status, 'handled');
+      assert.match(verdict.note, /workdir/);
+    }
+  });
+
+  it('marks an MCP envelope dereference as handled, while another map on undefined stays open', () => {
+    const verdict = classify("result | Error: code run failed (exception): TypeError: Cannot read properties of undefined (reading 'map')");
+    assert.equal(verdict.status, 'handled');
+    assert.match(verdict.note, /structuredContent/);
+  });
+
+  it('ignores memory MCP refusals that name a closed set or give no detail', () => {
+    const project = classify('subcall | Error: Error executing tool recall: project <project> 不在已登记的项目里');
+    assert.equal(project.status, 'ignore');
+    assert.match(project.note, /closed set|list_projects/);
+    for (const key of [
+      'subcall | Error: Error executing tool invalidate_memory',
+      'result | Error: code run failed (exception): ToolCallError: Error executing tool invalidate_memory',
+    ]) {
+      const generic = classify(key);
+      assert.equal(generic.status, 'ignore');
+      assert.match(generic.note, /MCP/);
+    }
+  });
+
+  it('ignores a permission refusal and a search the caller cut off', () => {
+    for (const key of [
+      'subcall | Error: task mutation requires its owner or Team Lead',
+      'subcall | grep was aborted before completion (tool timeout or caller cancellation)',
+    ]) {
+      const verdict = classify(key);
+      assert.equal(verdict.status, 'ignore');
+      assert.ok(verdict.note.length > 10);
+    }
+  });
+
+  it('marks a program a workspace move stopped as handled, because the move carries the note', () => {
+    const verdict = classify('result | Error: code run failed (abort): The workspace root changed to "<path>". The current program was stopped.');
+    assert.equal(verdict.status, 'handled');
+    assert.match(verdict.note, /note/);
+  });
+
+  it('marks a stripper failure that escaped the pre-flight as handled', () => {
+    const verdict = classify("result | Error: code run failed (exception): Expected ',', got '<lexing error>'");
+    assert.equal(verdict.status, 'handled');
+  });
+
+  it('leaves a provider whose contract is broken alone', () => {
+    const verdict = classify('result | Error: code run failed: runtime.resolve is not a function');
+    assert.equal(verdict.status, 'ignore');
+  });
+
+  it('leaves a caller-chosen subagent name alone', () => {
+    const verdict = classify('result | Error: agent name "lead/checker" was not found in this subagent tree; use list_agents to see the names');
+    assert.equal(verdict.status, 'ignore');
+  });
+});
