@@ -6,7 +6,7 @@ A community plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepsee
 
 ## Requirements
 
-- DSH `0.3.0-rc.4` up to, but not including, `0.4.0`. The bundle declares `engines.dsh` as `^0.3.0-rc.4`; DSH checks this range at install and load time.
+- DSH `0.3.0-rc.1` up to, but not including, `0.4.0`. The bundle declares `engines.dsh` as `^0.3.0-rc.1`; DSH checks this range at install and load time.
 - Node.js `^24.22.3 || >=26.13.1`, the same range DSH declares. The plugin has no runtime dependencies and no build step or install scripts.
 
 ## Install
