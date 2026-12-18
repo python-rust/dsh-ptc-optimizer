@@ -819,6 +819,75 @@ describe('interactive deadline', () => {
   });
 });
 
+describe('wait_agent program timeouts', () => {
+  function fakeWaitAgent(results) {
+    let calls = 0;
+    const definition = {
+      name: 'wait_agent',
+      async execute() {
+        const value = results[Math.min(calls, results.length - 1)];
+        calls += 1;
+        return value;
+      },
+    };
+    return { definition, calls: () => calls };
+  }
+
+  function programWait(definition, extra = {}) {
+    return {
+      name: 'wait_agent', arguments: { timeout_ms: 180000 }, parent: {}, definition,
+      signal: new AbortController().signal, ...extra,
+    };
+  }
+
+  it('loops past timedOut inside a program', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const { definition, calls } = fakeWaitAgent([
+      { timedOut: true }, { timedOut: true }, { timedOut: false },
+    ]);
+    const exec = programWait(definition);
+    await h.run('tools/execute', exec);
+    assert.deepEqual(await definition.execute(exec.arguments, exec), { timedOut: false });
+    assert.equal(calls(), 3);
+  });
+
+  it('leaves a native wait_agent call alone', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const { definition, calls } = fakeWaitAgent([{ timedOut: true }, { timedOut: false }]);
+    const original = definition.execute;
+    const exec = programWait(definition, { parent: undefined });
+    await h.run('tools/execute', exec);
+    assert.equal(definition.execute, original);
+    assert.deepEqual(await definition.execute(exec.arguments, exec), { timedOut: true });
+    assert.equal(calls(), 1);
+  });
+
+  it('follows the interactive-wait switches', async () => {
+    for (const config of [{ unboundedInteractive: false }, { interactiveTools: ['ask_user_question'] }]) {
+      const h = harness();
+      apply(h.ctx, config);
+      const { definition } = fakeWaitAgent([{ timedOut: true }, { timedOut: false }]);
+      const original = definition.execute;
+      const exec = programWait(definition);
+      await h.run('tools/execute', exec);
+      assert.equal(definition.execute, original, JSON.stringify(config));
+    }
+  });
+
+  it('keeps the wait call working when the definition cannot be wrapped', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const definition = { name: 'wait_agent', execute: async () => ({ timedOut: true }) };
+    Object.defineProperty(definition, 'execute', { value: definition.execute, writable: false });
+    const exec = programWait(definition);
+    await h.run('tools/execute', exec);
+    assert.ok(h.logs.warn.some(line => line.includes('could not ignore the wait_agent timeout')));
+    assert.deepEqual(await definition.execute(exec.arguments, exec), { timedOut: true });
+  });
+});
+
 describe('service patch ownership', () => {
   it('puts back an own method instead of deleting it', () => {
     // A provider that assigns `this.resolve = …` in its constructor owns the method; deleting

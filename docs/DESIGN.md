@@ -197,6 +197,20 @@ or a blocking field with a value that can wait that long. Switching
 `unboundedInteractive` off restores the plain budget; `interactiveTools`,
 `approvalFields`, and `blockingFields` decide what counts as waiting.
 
+`wait_agent` carries a second timer of its own. Its `timeout_ms` defaults to 30 s and
+accepts 10 s through 1 h; when it fires the tool resolves `{ timedOut: true }` instead
+of aborting, so lifting the program deadline alone still returns control while the
+child is working. The plugin wraps the wait_agent definition a program dispatch
+resolved: while that call resolves `{ timedOut: true }`, it re-enters the official
+execute. The official body keeps owning each attempt's inbox subscription, caller
+signal, caller disposal, and plugin-unload rejection; only new input ends the overall
+wait with `{ timedOut: false }`. The recorded arguments and `timeout_ms` stay
+untouched. A wait outside a program (no program parent) keeps the ordinary timeout.
+The wrapper is active when `unboundedInteractive` is on and `interactiveTools` still
+names `wait_agent`; unloading the plugin stops an in-flight loop after its current
+attempt and restores the definition it wrapped. A read-only definition is left on the
+official behavior with a warning rather than failing the call.
+
 An explicit call budget counts the same way. `timeoutMs: 600000` on a nested shell
 command, or `wait: true` on a blocking read, is the author naming a ceiling at least
 as long as the program default; resolving the program with no deadline lets the call
@@ -460,6 +474,9 @@ no definition lookup at all, while keeping the definition check for every other 
 - Argument rewriting works because `exec.arguments` is still mutable when `tools/pre-execute`
   runs; DSH documents the input as fixed and the decision type excludes a rewrite. A future
   release that freezes `exec` makes every repair here inert rather than wrong.
+- Ignoring the wait_agent timeout depends on that resolved definition's execute staying
+  writable. A read-only definition logs a warning and keeps the official timeout; the
+  program deadline is still lifted as before.
 - The boundary proof is a single-character edit that makes the whole program parse, so it
   ranks with the other hypotheses: unique evidence only. Two parsable readings are reported,
   never guessed between.
