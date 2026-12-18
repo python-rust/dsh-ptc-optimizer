@@ -1,6 +1,6 @@
 {
   "name": "dsh-ptc-optimizer",
-  "version": "0.18.1",
+  "version": "0.18.2",
   "description": "Repairs and explains failing PTC tool calls and programs before they cost another round trip.",
   "type": "module",
   "main": "lib/index.js",

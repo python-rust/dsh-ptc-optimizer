@@ -67,6 +67,28 @@ describe('notesFor', () => {
     assert.equal(other.length, 0, 'a value that did not come from an MCP tool is not this shape');
   });
 
+  it('explains HTML parsed as JSON when web_fetch returned it', () => {
+    const text = 'Error: code run failed (exception): SyntaxError: Unexpected token \'<\', "<html><hea"... is not valid JSON\n    at JSON.parse (<anonymous>)';
+    const program = [
+      'const a = await tools.web_fetch({ url: "https://api.github.com/repos/x/y/issues/1" });',
+      'const j = JSON.parse(a.body.content);',
+    ].join('\n');
+    const notes = notesFor({ text, program });
+    assert.equal(notes.length, 1);
+    assert.match(notes[0], /HTML/);
+    assert.match(notes[0], /statusCode/);
+    assert.match(notes[0], /body\.kind/);
+  });
+
+  it('does not blame the read line cap when JSON.parse received HTML', () => {
+    const text = 'Error: code run failed (exception): SyntaxError: Unexpected token \'<\', "<html><hea"... is not valid JSON';
+    const program = 'const page = await tools.read({ file_path: "page.html" }); const data = JSON.parse(page);';
+    const notes = notesFor({ text, program });
+    assert.equal(notes.length, 1);
+    assert.match(notes[0], /HTML/);
+    assert.doesNotMatch(notes[0], /truncates every line/);
+  });
+
   it('explains any undefined name read inside a template, not only bash specials', () => {
     const program = 'const r = await tools.bash({ command: `cd ${ROOTish} && ls` });';
     const notes = notesFor({ text: 'Error: ReferenceError: ROOTish is not defined', program });

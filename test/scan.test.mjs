@@ -61,6 +61,13 @@ describe('signature', () => {
     assert.equal(one, 'Error: code run failed (exception): TypeError: "…');
     assert.equal(one, two);
   });
+
+  it('collapses the quoted HTML prefix in a JSON.parse failure', () => {
+    const one = signature('Error: code run failed (exception): SyntaxError: Unexpected token \'<\', "<html><hea"... is not valid JSON\n    at JSON.parse (<anonymous>)');
+    const two = signature('Error: code run failed (exception): SyntaxError: Unexpected token \'<\', "<!DOCTYPE "... is not valid JSON');
+    assert.equal(one, "Error: code run failed (exception): SyntaxError: Unexpected token '<'");
+    assert.equal(one, two);
+  });
 });
 
 describe('classify', () => {
@@ -181,5 +188,12 @@ describe('classify', () => {
   it('leaves a caller-chosen subagent name alone', () => {
     const verdict = classify('result | Error: agent name "lead/checker" was not found in this subagent tree; use list_agents to see the names');
     assert.equal(verdict.status, 'ignore');
+  });
+
+  it('marks markup handed to JSON.parse as handled, because the hint names the fetch fields', () => {
+    const verdict = classify("result | Error: code run failed (exception): SyntaxError: Unexpected token '<'");
+    assert.equal(verdict.status, 'handled');
+    assert.match(verdict.note, /markup/);
+    assert.match(verdict.note, /body\.kind/);
   });
 });

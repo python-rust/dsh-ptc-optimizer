@@ -41,6 +41,7 @@ const HANDLED = [
   [/parent traversal crosses a missing directory/, 'path arguments are normalised before dispatch'],
   [/must be a number/, 'a null optional property is omitted'],
   [/Unterminated string in JSON/, 'the result explains the 2000-character line cap of read'],
+  [/Unexpected token '<'|Unexpected token < in JSON at position/, 'the result explains that JSON.parse received markup; a web_fetch result exposes statusCode and body.kind'],
   [/Cannot read properties of undefined \(reading '(?:text|stdout|stderr)'\)/, 'the result explains that only a foreground call carries stdout'],
   [/Cannot read properties of undefined \(reading 'map'\)/, 'when the value came from an MCP tool, the result explains that its payload is under `.structuredContent`; another undefined dereference is the program\'s own bug'],
   [/cannot read ".*": (?:binary file|invalid UTF-8 text)/, 'the result says to use bash for binary content'],
@@ -136,6 +137,9 @@ export function signature(text) {
   value = value.replace(/\/(?:[\w.@-]+\/)+[\w.@-]*/g, '<path>');
   // Short quoted names stay: they are what tells one schema complaint from another.
   value = value.replace(/"([^"]{41,})"/g, '"…"');
+  // A JSON.parse failure quotes the start of the body; the HTML error text differs per
+  // server while the mistake (parsing markup as JSON) is the same.
+  value = value.replace(/(Unexpected token '<'), .*$/, '$1');
   // A string used as a tag is quoted whole by TypeError, and a template literal spans
   // lines: the first line then carries an opening quote with no close. That text is
   // program data, not a signature, so collapse it and let every such program share one.
@@ -174,6 +178,7 @@ const ASSIST_MARKERS = [
   /keeps its scope between programs/, /the read was pointed at/, /the search was run over/,
   /asked for `sandbox_permissions` with a blank/, /sandbox mode that does not widen/,
   /The sandbox policy changed since the retained environment/,
+  /`JSON\.parse` received HTML/,
 ];
 
 /**
