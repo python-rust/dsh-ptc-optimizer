@@ -598,6 +598,21 @@ describe('syntax pre-flight', () => {
     assert.equal(silent.kind, 'accept', 'no note without a read call in the program');
   });
 
+  it('explains JSON parsed from a command result whose tail was capped', async () => {
+    const h = harness({ runtime: functionBody });
+    apply(h.ctx, undefined);
+    const program = [
+      'const rr = await tools.bash({ description: "Cat JSON", command: "cat /tmp/big.json" });',
+      'const d = JSON.parse(rr.stdout.text);',
+    ].join('\n');
+    const exec = await h.run('tools/execute', { name: 'run_code', callId: 'j3', arguments: { code: program } });
+    const token = String.fromCharCode(0xFFFD);
+    const decision = await h.post(exec, { isError: true, content: [{ type: 'text', text: `Error: code run failed (exception): SyntaxError: Unexpected token '${token}'` }] });
+    assert.equal(decision.kind, 'block');
+    assert.match(decision.feedback[0].text, /command output/);
+    assert.match(decision.feedback[0].text, /readFile/);
+  });
+
   it('names the escape when a bash variable is interpolated in a template literal', async () => {
     const h = harness({ runtime: functionBody });
     apply(h.ctx, undefined);

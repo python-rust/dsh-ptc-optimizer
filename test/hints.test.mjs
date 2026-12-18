@@ -102,6 +102,32 @@ describe('notesFor', () => {
     assert.match(notes[0], /totalLines/);
   });
 
+  it('explains JSON parsed from a capped command tail', () => {
+    const token = String.fromCharCode(0xFFFD);
+    const text = `Error: code run failed (exception): SyntaxError: Unexpected token '${token}'`;
+    const program = [
+      'const rr = await tools.bash({ description: "Cat current JSON", command: "cat /tmp/big.json" });',
+      'const d = JSON.parse(rr.stdout.text);',
+    ].join('\n');
+    const notes = notesFor({ text, program });
+    assert.equal(notes.length, 1);
+    assert.match(notes[0], /command output/);
+    assert.match(notes[0], /keeps only the tail/);
+    assert.match(notes[0], /replacement character/);
+    assert.match(notes[0], /readFile/);
+    assert.equal(notesFor({ text, program: 'const x = 1;' }).length, 0, 'no JSON.parse, no claim');
+  });
+
+  it('explains JSON parsed from binary text without blaming command output', () => {
+    const token = String.fromCharCode(0xFFFD);
+    const text = `Error: code run failed (exception): SyntaxError: Unexpected token '${token}'`;
+    const program = 'const header = JSON.parse(buf.subarray(4, 40).toString("utf8"));';
+    const notes = notesFor({ text, program });
+    assert.equal(notes.length, 1);
+    assert.match(notes[0], /invalid UTF-8/);
+    assert.doesNotMatch(notes[0], /keeps only the tail/);
+  });
+
   it('explains inline flags rejected by the JavaScript regex parser', () => {
     const text = 'Error: code run failed (exception): SyntaxError: Invalid regular expression: /(?i)trellis|spec/: Invalid group';
     const program = 'const ban = /(?i)trellis|spec|sessionex/;';

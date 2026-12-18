@@ -42,6 +42,7 @@ const HANDLED = [
   [/must be a number/, 'a null optional property is omitted'],
   [/Unterminated string in JSON|Expected double-quoted property name in JSON/, 'the result explains that read caps each line and each call, so JSON assembled from its lines can be cut short'],
   [/Unexpected token '<'|Unexpected token < in JSON at position/, 'the result explains that JSON.parse received markup; a web_fetch result exposes statusCode and body.kind'],
+  [/Unexpected token '\uFFFD'|Unexpected token \uFFFD in JSON/, 'the result explains that JSON.parse received truncated or non-UTF-8 text; command output keeps only a tail, so the file itself must be read'],
   [/Invalid regular expression: .*\(\?[a-z-]+[):].*Invalid group/, 'the result explains that JavaScript regex syntax has no inline flags; flags belong on the regex literal or RegExp argument'],
   [/Cannot read properties of undefined \(reading '(?:text|stdout|stderr)'\)/, 'the result explains that only a foreground call carries stdout'],
   [/Cannot read properties of undefined \(reading 'map'\)/, 'when the value came from an MCP tool, the result explains that its payload is under `.structuredContent`; another undefined dereference is the program\'s own bug'],
@@ -69,6 +70,7 @@ const IGNORED = [
   [/cannot (?:edit|write) .*file changed since it was read/, 'the file moved under the caller; re-reading is the caller decision'],
   [/tool call timed out after/, 'a retry could repeat side effects'],
   [/tool call aborted/, 'the caller cancelled; a retry would run the side effect again'],
+  [/resolve aborted/, 'the call was stopped before it could run, usually because another call in the same `Promise.all` failed; the root result is the actionable failure and explains the batch abort'],
   [/unknown tool/i, 'an unknown name never reaches pre-execute'],
   [/skill "[^"]+" is (?:unknown or no longer available|not available for model invocation)/, 'the skill is missing, renamed, or not invocable in this session; no call shape changes the catalog'],
   [/old_string matched \d+ times/, 'the anchor is real but not unique; the result explains how to make it unique, and no rewrite can pick the occurrence'],
@@ -114,6 +116,7 @@ const IGNORED = [
   [/was aborted before completion/, 'the search hit its cooperative timeout or the caller cancelled the program; narrowing the scope is the caller decision and retrying repeats the cost'],
   [/markers not found/, 'the program threw its own helper error; the message carries its indexOf results (-1 when a marker is absent), so the caller has to pick markers that exist in the text it read'],
   [/rpc-wire-naming pattern/, 'the program threw its own helper error because the line it searched for was absent; no PTC call shape changes the document it read'],
+  [/FFFD in [\w-]+/, 'the program threw its own content check after finding a U+FFFD replacement character; the error names the record and only the source text can change the outcome'],
   [/is format version \d+; this store reads version \d+/, 'the codegraph store on disk was written by a different version than the plugin reads; no PTC call shape changes another tool\'s index, and re-calling repeats the same refusal'],
 ];
 
@@ -146,6 +149,9 @@ export function signature(text) {
   // A JSON.parse failure quotes the start of the body; the HTML error text differs per
   // server while the mistake (parsing markup as JSON) is the same.
   value = value.replace(/(Unexpected token '<'), .*$/, '$1');
+  // When the invalid token itself is the replacement character, the cut bytes or binary
+  // data differ while the mistake (parsing truncated or non-UTF-8 text) is the same.
+  value = value.replace(/(Unexpected token '\uFFFD'), .*$/, '$1');
   // A string used as a tag is quoted whole by TypeError, and a template literal spans
   // lines: the first line then carries an opening quote with no close. That text is
   // program data, not a signature, so collapse it and let every such program share one.
@@ -186,6 +192,7 @@ const ASSIST_MARKERS = [
   /The sandbox policy changed since the retained environment/,
   /`JSON\.parse` received HTML/,
   /`JSON\.parse` received a `read` result/, /no inline flags/,
+  /replacement character \(U\+FFFD\)/,
 ];
 
 /**

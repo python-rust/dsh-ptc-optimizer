@@ -68,6 +68,14 @@ describe('signature', () => {
     assert.equal(one, "Error: code run failed (exception): SyntaxError: Unexpected token '<'");
     assert.equal(one, two);
   });
+
+  it('collapses the quoted fragment after a replacement-character JSON token', () => {
+    const token = String.fromCharCode(0xFFFD);
+    const one = signature(`Error: code run failed (exception): SyntaxError: Unexpected token '${token}', "${token}abc"... is not valid JSON`);
+    const two = signature(`Error: code run failed (exception): SyntaxError: Unexpected token '${token}', "${token}xyz"... is not valid JSON`);
+    assert.equal(one, `Error: code run failed (exception): SyntaxError: Unexpected token '${token}'`);
+    assert.equal(one, two);
+  });
 });
 
 describe('classify', () => {
@@ -169,6 +177,14 @@ describe('classify', () => {
     }
   });
 
+  it('ignores calls aborted by a failing sibling batch', () => {
+    for (const key of ['subcall | Error: resolve aborted', 'subcall | resolve aborted']) {
+      const verdict = classify(key);
+      assert.equal(verdict.status, 'ignore');
+      assert.match(verdict.note, /batch/);
+    }
+  });
+
   it('marks a program a workspace move stopped as handled, because the move carries the note', () => {
     const verdict = classify('result | Error: code run failed (abort): The workspace root changed to "<path>". The current program was stopped.');
     assert.equal(verdict.status, 'handled');
@@ -195,6 +211,13 @@ describe('classify', () => {
     assert.equal(verdict.status, 'handled');
     assert.match(verdict.note, /markup/);
     assert.match(verdict.note, /body\.kind/);
+  });
+
+  it('marks replacement-character JSON input as handled, because the result explains truncation or bad bytes', () => {
+    const token = String.fromCharCode(0xFFFD);
+    const verdict = classify(`result | Error: code run failed (exception): SyntaxError: Unexpected token '${token}'`);
+    assert.equal(verdict.status, 'handled');
+    assert.match(verdict.note, /truncated|tail|UTF-8/);
   });
 
   it('marks a read-capped JSON parse failure as handled, because the result explains the caps', () => {
@@ -230,6 +253,7 @@ describe('classify', () => {
       'result | Error: code run failed (exception): TypeError: Assignment to constant variable.',
       "result | Error: code run failed (exception): ReferenceError: Cannot access 't8' before initialization",
       'result | Error: code run failed (exception): Error: rpc-wire-naming pattern',
+      'result | Error: code run failed (exception): Error: FFFD in G02-45',
     ]) {
       const verdict = classify(key);
       assert.equal(verdict.status, 'ignore', key);
