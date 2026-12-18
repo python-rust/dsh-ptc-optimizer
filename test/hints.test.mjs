@@ -80,13 +80,36 @@ describe('notesFor', () => {
     assert.match(notes[0], /body\.kind/);
   });
 
-  it('does not blame the read line cap when JSON.parse received HTML', () => {
+  it('does not blame the read caps when JSON.parse received HTML', () => {
     const text = 'Error: code run failed (exception): SyntaxError: Unexpected token \'<\', "<html><hea"... is not valid JSON';
     const program = 'const page = await tools.read({ file_path: "page.html" }); const data = JSON.parse(page);';
     const notes = notesFor({ text, program });
     assert.equal(notes.length, 1);
     assert.match(notes[0], /HTML/);
-    assert.doesNotMatch(notes[0], /truncates every line/);
+    assert.doesNotMatch(notes[0], /caps each line/);
+  });
+
+  it('explains JSON assembled from a read window cut by the byte cap', () => {
+    const text = 'Error: code run failed (exception): SyntaxError: Expected double-quoted property name in JSON at position 27511 (line 681 column 19)';
+    const program = [
+      'const r = await tools.read({ file_path: "/tmp/plan.json" });',
+      'const data = JSON.parse(r.lines.map(l => l.text).join("\\n"));',
+    ].join('\n');
+    const notes = notesFor({ text, program });
+    assert.equal(notes.length, 1);
+    assert.match(notes[0], /caps each line at 2000 characters/);
+    assert.match(notes[0], /50 KB/);
+    assert.match(notes[0], /totalLines/);
+  });
+
+  it('explains inline flags rejected by the JavaScript regex parser', () => {
+    const text = 'Error: code run failed (exception): SyntaxError: Invalid regular expression: /(?i)trellis|spec/: Invalid group';
+    const program = 'const ban = /(?i)trellis|spec|sessionex/;';
+    const notes = notesFor({ text, program });
+    assert.equal(notes.length, 1);
+    assert.match(notes[0], /no inline flags/);
+    assert.match(notes[0], /new RegExp/);
+    assert.equal(notesFor({ text, program: 'const ban = /trellis|spec/;' }).length, 0, 'no inline flag in the pattern, no claim');
   });
 
   it('explains any undefined name read inside a template, not only bash specials', () => {

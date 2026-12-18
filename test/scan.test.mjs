@@ -196,4 +196,44 @@ describe('classify', () => {
     assert.match(verdict.note, /markup/);
     assert.match(verdict.note, /body\.kind/);
   });
+
+  it('marks a read-capped JSON parse failure as handled, because the result explains the caps', () => {
+    const verdict = classify('result | code run failed (exception): SyntaxError: Expected double-quoted property name in JSON at position <n> (line <n> column 19)');
+    assert.equal(verdict.status, 'handled');
+    assert.match(verdict.note, /read caps/);
+  });
+
+  it('marks an inline JavaScript regex flag rejection as handled, because the result explains the flags', () => {
+    const verdict = classify('result | SyntaxError: Invalid regular expression: /(?i)trellis|spec/: Invalid group');
+    assert.equal(verdict.status, 'handled');
+    assert.match(verdict.note, /no inline flags/);
+  });
+
+  it('ignores unknown tools, missing skills, and memory-server refusals', () => {
+    for (const key of [
+      "result | Error: Unknown tool: 'get_bank'",
+      'subcall | Error: Unknown tool: memory_write_team',
+      'result | Error: code run failed (exception): ToolCallError: Unknown tool: memory_write_team',
+      'subcall | Error: skill "hindsight-team-memory" is unknown or no longer available',
+      'result | Error: skill "office-docx" is not available for model invocation',
+      'subcall | Error: Error executing tool invalidate_memory: Hindsight <n>: {"detail":"…"}',
+      'result | Error: code run failed (exception): ToolCallError: Error executing tool invalidate_memory: Hindsight <n>: {"detail":"…"}',
+    ]) {
+      const verdict = classify(key);
+      assert.equal(verdict.status, 'ignore', key);
+      assert.ok(verdict.note.length > 10);
+    }
+  });
+
+  it('ignores JavaScript mistakes and program guards that never reach a tool call', () => {
+    for (const key of [
+      'result | Error: code run failed (exception): TypeError: Assignment to constant variable.',
+      "result | Error: code run failed (exception): ReferenceError: Cannot access 't8' before initialization",
+      'result | Error: code run failed (exception): Error: rpc-wire-naming pattern',
+    ]) {
+      const verdict = classify(key);
+      assert.equal(verdict.status, 'ignore', key);
+      assert.ok(verdict.note.length > 10);
+    }
+  });
 });

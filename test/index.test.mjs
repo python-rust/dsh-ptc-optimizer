@@ -588,7 +588,8 @@ describe('syntax pre-flight', () => {
     const exec = await h.run('tools/execute', { name: 'run_code', callId: 'j1', arguments: { code: withRead } });
     const decision = await h.post(exec, { isError: true, content: [{ type: 'text', text: 'Error: code run failed (exception): SyntaxError: Unterminated string in JSON at position 2034' }] });
     assert.equal(decision.kind, 'block');
-    assert.match(decision.feedback[0].text, /truncates every line at 2000 characters/);
+    assert.match(decision.feedback[0].text, /caps each line at 2000 characters/);
+    assert.match(decision.feedback[0].text, /totalLines/);
 
     const withoutRead = harness({ runtime: functionBody });
     apply(withoutRead.ctx, undefined);

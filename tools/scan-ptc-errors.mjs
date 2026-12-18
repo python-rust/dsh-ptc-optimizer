@@ -40,8 +40,9 @@ const HANDLED = [
   [/offset .*out of range/, 'the window is moved back onto the file'],
   [/parent traversal crosses a missing directory/, 'path arguments are normalised before dispatch'],
   [/must be a number/, 'a null optional property is omitted'],
-  [/Unterminated string in JSON/, 'the result explains the 2000-character line cap of read'],
+  [/Unterminated string in JSON|Expected double-quoted property name in JSON/, 'the result explains that read caps each line and each call, so JSON assembled from its lines can be cut short'],
   [/Unexpected token '<'|Unexpected token < in JSON at position/, 'the result explains that JSON.parse received markup; a web_fetch result exposes statusCode and body.kind'],
+  [/Invalid regular expression: .*\(\?[a-z-]+[):].*Invalid group/, 'the result explains that JavaScript regex syntax has no inline flags; flags belong on the regex literal or RegExp argument'],
   [/Cannot read properties of undefined \(reading '(?:text|stdout|stderr)'\)/, 'the result explains that only a foreground call carries stdout'],
   [/Cannot read properties of undefined \(reading 'map'\)/, 'when the value came from an MCP tool, the result explains that its payload is under `.structuredContent`; another undefined dereference is the program\'s own bug'],
   [/cannot read ".*": (?:binary file|invalid UTF-8 text)/, 'the result says to use bash for binary content'],
@@ -68,7 +69,8 @@ const IGNORED = [
   [/cannot (?:edit|write) .*file changed since it was read/, 'the file moved under the caller; re-reading is the caller decision'],
   [/tool call timed out after/, 'a retry could repeat side effects'],
   [/tool call aborted/, 'the caller cancelled; a retry would run the side effect again'],
-  [/unknown tool/, 'an unknown name never reaches pre-execute'],
+  [/unknown tool/i, 'an unknown name never reaches pre-execute'],
+  [/skill "[^"]+" is (?:unknown or no longer available|not available for model invocation)/, 'the skill is missing, renamed, or not invocable in this session; no call shape changes the catalog'],
   [/old_string matched \d+ times/, 'the anchor is real but not unique; the result explains how to make it unique, and no rewrite can pick the occurrence'],
   [/old_string and new_string must differ/, 'a no-op edit is the caller mistake'],
   [/old_string must be a non-empty string/, 'an empty anchor cannot be repaired without inventing which text was meant'],
@@ -91,6 +93,8 @@ const IGNORED = [
   [/must be a string without null bytes/, 'the command string carried a null byte; no repair invents the text that was meant'],
   [/Invalid patch at line/, 'the patch text is malformed; the tool already reports the line and the parser rule that failed'],
   [/ReferenceError: \w+ is not defined/, 'no rewrite: the message alone does not say whether the name came from a `${…}` substitution. When it did, and the program never declares it, the result already explains the escape; otherwise it is the caller mistake'],
+  [/Assignment to constant variable/, 'the program reassigned its own `const` binding; no tool call shape is involved'],
+  [/Cannot access '[^']+' before initialization/, 'the program read its own binding before the declaration ran; no tool call shape is involved'],
   [/runtime\.resolve is not a function/, 'a provider that lost `resolve` breaks the runtime contract itself, since the host resolves every program through it; no call shape causes it, and the plugin refuses to wrap a missing method'],
   [/cannot get required service "[\w-]+" in inactive context/, 'a service lookup after its context went inactive; only the caller can wait for a live context'],
   [/goal "[^"]*" is already active and armed/, 'the message already says to complete or pause the goal first; nothing in the call can be repaired'],
@@ -98,6 +102,7 @@ const IGNORED = [
   [/subagent limit reached \(active child limit: \d+\)/, 'a capacity limit, not a call shape; the message says to wait for a child to finish'],
   [/mcp-client\([^)]*\): server is disconnected/, 'the MCP server has to come back; no rewrite of the call changes that'],
   [/Error executing tool [\w$]+$/, 'the MCP server failed the call without detail; PTC cannot infer the server-side state behind it'],
+  [/invalidate_memory: Hindsight/, 'the memory server rejected this invalidation by its own curation rules (observations are not world/experience facts); no argument rewrite changes it'],
   [/不在已登记的项目里/, 'project is the memory server\'s closed set; the message already lists the valid registrations, so the caller has to pick one (list_projects returns them), not a call shape a plugin can rewrite'],
   [/Invalid package /, 'an install spec the launcher rejects; the caller has to name a real package'],
   [/the \.\w+ extension (?:declares|does not declare)/, 'the bytes and the extension disagree; the tool already names the fix (rename to the real format), and no rewrite can change the bytes'],
@@ -108,6 +113,7 @@ const IGNORED = [
   [/task mutation requires its owner or Team Lead/, 'the caller is not the task owner or Team Lead; no argument rewrite changes who is acting'],
   [/was aborted before completion/, 'the search hit its cooperative timeout or the caller cancelled the program; narrowing the scope is the caller decision and retrying repeats the cost'],
   [/markers not found/, 'the program threw its own helper error; the message carries its indexOf results (-1 when a marker is absent), so the caller has to pick markers that exist in the text it read'],
+  [/rpc-wire-naming pattern/, 'the program threw its own helper error because the line it searched for was absent; no PTC call shape changes the document it read'],
   [/is format version \d+; this store reads version \d+/, 'the codegraph store on disk was written by a different version than the plugin reads; no PTC call shape changes another tool\'s index, and re-calling repeats the same refusal'],
 ];
 
@@ -179,6 +185,7 @@ const ASSIST_MARKERS = [
   /asked for `sandbox_permissions` with a blank/, /sandbox mode that does not widen/,
   /The sandbox policy changed since the retained environment/,
   /`JSON\.parse` received HTML/,
+  /`JSON\.parse` received a `read` result/, /no inline flags/,
 ];
 
 /**
