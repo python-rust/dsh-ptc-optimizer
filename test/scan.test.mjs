@@ -113,6 +113,46 @@ describe('classify', () => {
     }
   });
 
+  it('ignores nested execution timeouts and MCP transport failures', () => {
+    for (const [key, reason] of [
+      ['subcall | Error: execution timed out during execution (120000ms)', /deadline/],
+      ['subcall | Error: MCP tool "search_overviews" failed: TypeError: fetch failed, cause: SocketError: other side closed', /transport/],
+      ['subcall | Error: ToolCallError: MCP tool "search_overviews" failed: TypeError: fetch failed, cause: SocketError: other side closed', /transport/],
+      ['result | Error: code run failed (exception): ToolCallError: MCP tool "search_overviews" failed: TypeError: fetch failed, cause: SocketError: other side closed', /transport/],
+    ]) {
+      const verdict = classify(key);
+      assert.equal(verdict.status, 'ignore', key);
+      assert.match(verdict.note, reason);
+    }
+  });
+
+  it('ignores team task state and revision conflicts', () => {
+    for (const [key, reason] of [
+      ['subcall | Error: team task "task-12" is in_progress; claim requires pending', /task state/],
+      ['result | Error: code run failed (exception): ToolCallError: team task "task-12" is blocked', /task state/],
+      ['result | Error: team task "task-4" is not ready to claim', /task state/],
+      ['result | Error: stale team task "task-4" revision 3; current revision is 4', /revision/],
+      ['subcall | Error: stale team task "task-5" revision 3; current revision is 4', /revision/],
+    ]) {
+      const verdict = classify(key);
+      assert.equal(verdict.status, 'ignore', key);
+      assert.match(verdict.note, reason);
+    }
+  });
+
+  it('ignores gone peers and the subagent terminal boundary', () => {
+    for (const [key, reason] of [
+      ['subcall | Error: subagent "check-code" is unavailable', /peer is gone/],
+      ['result | Error: code run failed (exception): ToolCallError: subagent "check-code" is unavailable', /peer is gone/],
+      ["subcall | Error: Subagents cannot read the user's terminals, which belong to the main conversation; report what you need to the main agent instead.", /capability boundary/],
+      ['subcall | Error: Subagents cannot open terminals because the user cannot see them; use bash for shell commands instead.', /capability boundary/],
+    ]) {
+      const verdict = classify(key);
+      assert.equal(verdict.status, 'ignore', key);
+      assert.match(verdict.note, reason);
+    }
+  });
+
   it('marks a shape that must not be repaired as ignored, with a reason', () => {
    const verdict = classify('result | Error: tool call aborted');
    assert.equal(verdict.status, 'ignore');
