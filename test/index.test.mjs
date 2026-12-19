@@ -645,6 +645,17 @@ describe('syntax pre-flight', () => {
     const silent = await other.post(sequential, { isError: true, content: [{ type: 'text', text: 'Error: code run failed (exception): ToolCallError: cannot read "/nope": not found' }] });
     assert.equal(silent.kind, 'accept', 'a sequential await gets no batch note');
   });
+  it('explains a query list above the configured per-call cap', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const decision = await h.post(
+      { name: 'web_search', callId: 'wq1', arguments: { queries: ['a', 'b', 'c'] } },
+      { isError: true, content: [{ type: 'text', text: 'Error: invalid arguments: queries must contain at most 10 queries' }] },
+    );
+    assert.equal(decision.kind, 'block');
+    assert.match(decision.feedback[0].text, /Split the list into calls/);
+  });
+
   it('explains the regex construct ripgrep rejected', async () => {
     const h = harness();
     apply(h.ctx, undefined);

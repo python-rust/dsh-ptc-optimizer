@@ -128,6 +128,21 @@ describe('notesFor', () => {
     assert.doesNotMatch(notes[0], /keeps only the tail/);
   });
 
+  it('explains a query list above the configured per-call cap', () => {
+    const ten = notesFor({ text: 'Error: invalid arguments: queries must contain at most 10 queries' });
+    assert.equal(ten.length, 1);
+    assert.match(ten[0], /limited to 10 per call/);
+    assert.match(ten[0], /Split the list into calls/);
+    assert.match(ten[0], /did not run/);
+    const one = notesFor({ text: 'Error: invalid arguments: queries must contain at most 1 query' });
+    assert.equal(one.length, 1);
+    assert.match(one[0], /limited to 1 per call/);
+    const bare = notesFor({ text: 'Error: queries must contain at most 4 queries' });
+    assert.equal(bare.length, 1);
+    assert.match(bare[0], /limited to 4 per call/);
+    assert.equal(notesFor({ text: 'Error: queries must contain at most 10 things' }).length, 0, 'another shape gets no claim');
+  });
+
   it('explains inline flags rejected by the JavaScript regex parser', () => {
     const text = 'Error: code run failed (exception): SyntaxError: Invalid regular expression: /(?i)trellis|spec/: Invalid group';
     const program = 'const ban = /(?i)trellis|spec|sessionex/;';

@@ -33,6 +33,7 @@ const HANDLED = [
   [/code run failed \(syntax error\)/, 'syntax pre-flight repairs it, names the line (a line whose `"` do not pair up, when the stripper gives no position), or rejects a module with its own reason'],
   [/code run failed \(exception\): .*'<lexing error>'/, 'the syntax pre-flight rejects this shape with a located message; this `(exception)` form predates the check reaching that transport — the recorded program fails `syntaxProblem` today'],
   [/invalid arguments: limit must be less than or equal to|must be an integer from/, 'a learned cap clamps the value'],
+  [/queries must contain at most (?:\d+|<n>) quer(?:y|ies)/, 'the result explains that the query list exceeds the configured per-call cap and must be split into smaller calls'],
   [/cannot read .*not found/, 'read path repair or the directory listing, for a relative path too'],
   [/not a regular file/, 'the result names the directory and lists its entries when the read path is a directory; the read is not turned into a listing'],
   [/old_string was not found/, 'the anchor is repaired when provable; otherwise the result names the line where the anchor and the file diverge'],
@@ -77,6 +78,7 @@ const IGNORED = [
   [/old_string and new_string must differ/, 'a no-op edit is the caller mistake'],
   [/old_string must be a non-empty string/, 'an empty anchor cannot be repaired without inventing which text was meant'],
   [/DeepSeek (?:API|web) (?:error|request failed)/, 'the model or network transport failed upstream; no call shape can be repaired'],
+  [/GitHub API error/, 'the GitHub API refused the request upstream (authentication, rate limit, or access policy); no argument rewrite changes it'],
   [/the user cancelled/, 'the user answered the prompt by cancelling; that is the outcome, not a defect'],
   [/wait aborted/, 'the wait was cancelled; retrying would block again'],
   [/active (?:teammate|subagent) "[^"]*" not found/, 'the peer is gone; the caller has to pick a live one'],
@@ -193,6 +195,7 @@ const ASSIST_MARKERS = [
   /`JSON\.parse` received HTML/,
   /`JSON\.parse` received a `read` result/, /no inline flags/,
   /replacement character \(U\+FFFD\)/,
+  /limited to \d+ per call/,
 ];
 
 /**

@@ -89,6 +89,19 @@ describe('classify', () => {
     assert.ok(verdict.note.length > 10);
   });
 
+  it('marks a query list over the configured cap as handled, because the result explains the split', () => {
+    for (const bound of ['10', '<n>']) {
+      for (const prefix of ['subcall | Error: ', 'result | Error: code run failed (exception): ToolCallError: ', 'result | Error: ']) {
+        const verdict = classify(prefix + 'invalid arguments: queries must contain at most ' + bound + ' queries');
+        assert.equal(verdict.status, 'handled', bound);
+        assert.match(verdict.note, /split/);
+      }
+    }
+    const bare = classify('result | Error: queries must contain at most 4 queries');
+    assert.equal(bare.status, 'handled');
+    assert.match(bare.note, /split/);
+  });
+
   it('marks a shape that must not be repaired as ignored, with a reason', () => {
    const verdict = classify('result | Error: tool call aborted');
    assert.equal(verdict.status, 'ignore');
@@ -245,6 +258,17 @@ describe('classify', () => {
       const verdict = classify(key);
       assert.equal(verdict.status, 'ignore', key);
       assert.ok(verdict.note.length > 10);
+    }
+  });
+
+  it('ignores GitHub API failures as upstream refusals', () => {
+    for (const key of [
+      'subcall | Error: GitHub API error (HTTP <n>)',
+      'result | Error: code run failed (exception): ToolCallError: GitHub API error (HTTP <n>)',
+    ]) {
+      const verdict = classify(key);
+      assert.equal(verdict.status, 'ignore');
+      assert.match(verdict.note, /GitHub|upstream/);
     }
   });
 
