@@ -38,6 +38,7 @@ const HANDLED = [
   [/not a regular file/, 'the result names the directory and lists its entries when the read path is a directory; the read is not turned into a listing'],
   [/old_string was not found/, 'the anchor is repaired when provable; otherwise the result names the line where the anchor and the file diverge'],
   [/missing required property "?description/, 'description derived from the command'],
+  [/Error executing tool memory_write: \d+ validation error for memory_writeArguments/, 'the plugin moves a supplied `text` to the required `content` field when the schema declares `content` but not `text`; a rejection that still reaches the result explains the field name'],
   [/offset .*out of range/, 'the window is moved back onto the file'],
   [/parent traversal crosses a missing directory/, 'path arguments are normalised before dispatch'],
   [/must be a number/, 'a null optional property is omitted'],
@@ -195,7 +196,7 @@ const ASSIST_MARKERS = [
   /`JSON\.parse` received HTML/,
   /`JSON\.parse` received a `read` result/, /no inline flags/,
   /replacement character \(U\+FFFD\)/,
-  /limited to \d+ per call/,
+  /limited to \d+ per call/, /requires its value in `content`/,
 ];
 
 /**

@@ -102,6 +102,17 @@ describe('classify', () => {
     assert.match(bare.note, /split/);
   });
 
+  it('marks a memory_write validation error as handled, because text is repaired to content', () => {
+    for (const key of [
+      'subcall | Error: Error executing tool memory_write: 1 validation error for memory_writeArguments',
+      'result | Error: code run failed (exception): ToolCallError: Error executing tool memory_write: 1 validation error for memory_writeArguments',
+    ]) {
+      const verdict = classify(key);
+      assert.equal(verdict.status, 'handled');
+      assert.match(verdict.note, /text.*content/);
+    }
+  });
+
   it('marks a shape that must not be repaired as ignored, with a reason', () => {
    const verdict = classify('result | Error: tool call aborted');
    assert.equal(verdict.status, 'ignore');

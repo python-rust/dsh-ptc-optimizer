@@ -249,7 +249,10 @@ definition and:
   and requires both, so `bash("ls -la", "list files")` has no recoverable order and is
   left for the schema to reject rather than run `list files` as the command;
 - coerces a value to the declared type (`offset: "2"`, `multi_select: "true"`);
-- clamps a number to a declared `minimum` / `maximum`.
+- clamps a number to a declared `minimum` / `maximum`;
+- moves a value supplied under the known alias `text` onto a required string property named
+  `content` when the schema declares no `text` property. The only pair is `text` → `content`;
+  a tool that declares both, makes `content` optional, or uses another name is left alone.
 
 Argument text that failed to parse is kept by the pipeline as the raw string. It is never
 read as a positional value: `{"pattern": "foo",}` mapped onto `pattern` would search for

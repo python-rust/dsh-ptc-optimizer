@@ -46,7 +46,7 @@ Once enabled, the plugin works through DSH tool hooks. It adds no tools, panels,
 | Program syntax | Repairs shapes whose fix is proven by re-parsing the program with the runtime's own stripper. When no fix is proven, it reports the line, column, and a code frame. |
 | Program deadlines | Resolves a program with no deadline when it calls an interactive tool or sets an approval or blocking field. |
 | Subagent waits | A program's `wait_agent` call ignores its own timeout and keeps waiting until new inbox input arrives. The official tool still owns interruption, cancellation, and cleanup. |
-| Argument shapes | Maps positional arguments when the order is unambiguous, coerces and clamps values to the registered schema, and derives a required `description` from a command. |
+| Argument shapes | Maps positional arguments when the order is unambiguous, moves a `text` argument to `content` when the schema requires `content` and declares no `text`, coerces and clamps values to the registered schema, and derives a required `description` from a command. |
 | Paths and anchors | Repairs whitespace-only edit anchors, normalizes path syntax, redirects a read or search to the nearest existing directory when the match is unique, and moves read windows that start past EOF. |
 | Result notes | Explains failures that cannot be repaired, such as a missing workdir, reading a directory, JSON cut off by `read`, an MCP result read through the wrong field, a job id from another session, and shell expansions in template strings. |
 
@@ -79,7 +79,7 @@ The plugin has no configuration page. Override the `ptc-optimizer` row in the pr
 
 ## Behavior and limits
 
-- Repairs avoid invention where possible: a syntax repair must make the program parse, a schema repair must satisfy the declared schema, and a path substitution must have a single match. These checks are syntactic or schema-based, not intent-based; read the result note if a change matters.
+- Repairs avoid invention where possible: a syntax repair must make the program parse, a schema repair must satisfy the declared schema (a field-name alias is used only when the schema declares the target name and not the alias), and a path substitution must have a single match. These checks are syntactic or schema-based, not intent-based; read the result note if a change matters.
 - The plugin does not approve escalations, widen permissions, or invent justifications. Requests that really widen go to DSH's approval flow unchanged.
 - The interactive-deadline check is lexical. A wait hidden inside a `${…}` template substitution is not matched, and custom blocking tools need to be listed in `interactiveTools` or `blockingFields`.
 - A program's `wait_agent` keeps the official inbox rules: new messages, completion notifications, and user steering end it; queued next-turn messages, unrelated inboxes, and agent status changes do not. Its `timeout_ms` validation is unchanged, and a native wait outside a program keeps the official timeout.

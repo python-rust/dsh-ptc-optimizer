@@ -95,6 +95,40 @@ describe('repairArguments', () => {
   });
 });
 
+describe('repairArguments field aliases', () => {
+  const memoryWrite = {
+    name: 'mcp__memory__memory_write',
+    parameters: {
+      type: 'object',
+      required: ['project', 'content'],
+      properties: {
+        project: { type: 'array', items: { type: 'string' } },
+        content: { type: 'string' },
+      },
+    },
+  };
+
+  it('moves text onto a required string content field', () => {
+    const repaired = repairArguments(memoryWrite, { project: ['general'], text: 'the fact' });
+    assert.deepEqual(repaired.arguments, { project: ['general'], content: 'the fact' });
+    assert.match(repaired.notes.join(' '), /`text` is not a declared field; its value was supplied as `content`/);
+  });
+
+  it('never replaces an existing content field', () => {
+    assert.equal(repairArguments(memoryWrite, { project: ['general'], content: 'keep', text: 'other' }), undefined);
+  });
+
+  it('leaves a schema that declares text itself alone', () => {
+    const both = { parameters: { type: 'object', required: ['content'], properties: { text: { type: 'string' }, content: { type: 'string' } } } };
+    assert.equal(repairArguments(both, { text: 'value' }), undefined);
+  });
+
+  it('does not invent an optional content field', () => {
+    const optional = { parameters: { type: 'object', properties: { content: { type: 'string' } } } };
+    assert.equal(repairArguments(optional, { text: 'value' }), undefined);
+  });
+});
+
 describe('learnBound', () => {
   it('reads the bound out of the rejection text', () => {
     assert.deepEqual(learnBound('invalid arguments: limit must be less than or equal to 2000'), { field: 'limit', maximum: 2000 });

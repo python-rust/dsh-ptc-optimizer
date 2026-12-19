@@ -143,6 +143,15 @@ describe('notesFor', () => {
     assert.equal(notesFor({ text: 'Error: queries must contain at most 10 things' }).length, 0, 'another shape gets no claim');
   });
 
+  it('explains the memory_write field name when the validation error still reaches the result', () => {
+    const text = 'Error executing tool memory_write: 1 validation error for memory_writeArguments\ncontent\n  Field required [type=missing]';
+    const notes = notesFor({ text });
+    assert.equal(notes.length, 1);
+    assert.match(notes[0], /requires its value in `content`/);
+    assert.match(notes[0], /not a declared field/);
+    assert.equal(notesFor({ text: 'Error executing tool memory_write: 1 validation error for memory_writeArguments\nproject\n  Field required [type=missing]' }).length, 0);
+  });
+
   it('explains inline flags rejected by the JavaScript regex parser', () => {
     const text = 'Error: code run failed (exception): SyntaxError: Invalid regular expression: /(?i)trellis|spec/: Invalid group';
     const program = 'const ban = /(?i)trellis|spec|sessionex/;';
