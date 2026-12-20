@@ -157,6 +157,17 @@ describe('classify', () => {
    const verdict = classify('result | Error: tool call aborted');
    assert.equal(verdict.status, 'ignore');
    assert.ok(verdict.note.length > 10, 'an ignore without a reason is a decision nobody can review');
+ });
+
+  it('ignores a disposed PTC tool registry and a canceled execution', () => {
+    for (const [key, reason] of [
+      ['subcall | Error: PTC tool registry disposed', /registry/],
+      ['result | Error: code run failed (abort): execution canceled; retained variables were preserved', /cancel/],
+    ]) {
+      const verdict = classify(key);
+      assert.equal(verdict.status, 'ignore', key);
+      assert.match(verdict.note, reason);
+    }
   });
 
   it('marks a string tagged with a template as handled, because the hint explains it', () => {
