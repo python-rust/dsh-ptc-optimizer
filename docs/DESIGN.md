@@ -201,11 +201,21 @@ or a blocking field with a value that can wait that long. Switching
 accepts 10 s through 1 h; when it fires the tool resolves `{ timedOut: true }` instead
 of aborting, so lifting the program deadline alone still returns control while the
 child is working. The plugin wraps the wait_agent definition a program dispatch
-resolved: while that call resolves `{ timedOut: true }`, it re-enters the official
+resolved: while that call resolves `{ timedOut: true }`, it can re-enter the official
 execute. The official body keeps owning each attempt's inbox subscription, caller
-signal, caller disposal, and plugin-unload rejection; only new input ends the overall
-wait with `{ timedOut: false }`. The recorded arguments and `timeout_ms` stay
+signal, caller disposal, and plugin-unload rejection; new input ends an attempt with
+`{ timedOut: false }`. The recorded arguments and `timeout_ms` stay
 untouched. A wait outside a program (no program parent) keeps the ordinary timeout.
+
+Re-entering without another subagent is unsafe: queued next-turn input cannot end the
+official next-step wait either, so the current turn could never finish. The wrapper
+therefore re-enters only while the caller's tree still has a live subagent activation.
+It reads `ctx.get('subagents').capacityOf(caller)`: the count includes starting, resident,
+stopping, and external child slots, while the tree root consumes none. A child caller's
+own slot is subtracted because it cannot wake itself. When no other live subagent
+remains, or the service or lookup is unavailable, the wrapper returns the official
+`{ timedOut: true }` result instead of re-entering.
+
 The wrapper is active when `unboundedInteractive` is on and `interactiveTools` still
 names `wait_agent`; unloading the plugin stops an in-flight loop after its current
 attempt and restores the definition it wrapped. A read-only definition is left on the
@@ -478,8 +488,10 @@ no definition lookup at all, while keeping the definition check for every other 
   runs; DSH documents the input as fixed and the decision type excludes a rewrite. A future
   release that freezes `exec` makes every repair here inert rather than wrong.
 - Ignoring the wait_agent timeout depends on that resolved definition's execute staying
-  writable. A read-only definition logs a warning and keeps the official timeout; the
-  program deadline is still lifted as before.
+  writable and on the subagents service reporting `capacityOf` and `rootOf`. A read-only
+  definition logs a warning and keeps the official timeout; a missing service or failed
+  capacity lookup also keeps the official timeout. The program deadline is still lifted
+  as before.
 - The boundary proof is a single-character edit that makes the whole program parse, so it
   ranks with the other hypotheses: unique evidence only. Two parsable readings are reported,
   never guessed between.

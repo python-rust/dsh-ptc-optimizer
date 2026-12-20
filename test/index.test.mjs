@@ -27,8 +27,8 @@ const THIRD_PARTY_DEFINITION = {
   parameters: { type: 'object', properties: { sandbox_permissions: { type: 'string' }, justification: { type: 'string' } } },
 };
 
-/** Minimal cordis stand-in: records listeners per event and serves the two services. */
-function harness({ mode = 'danger-full-access', definitions = {}, runtime, noPolicy = false, workspaceRoot } = {}) {
+/** Minimal cordis stand-in: records listeners per event and serves the stubbed services. */
+function harness({ mode = 'danger-full-access', definitions = {}, runtime, noPolicy = false, workspaceRoot, subagents } = {}) {
   const listeners = new Map();
   const logs = { info: [], warn: [], debug: [] };
   const ctx = {
@@ -42,6 +42,7 @@ function harness({ mode = 'danger-full-access', definitions = {}, runtime, noPol
     get(name) {
       if (name === 'sandboxPolicy') return noPolicy ? undefined : { resolve: () => ({ mode, ...workspaceRoot === undefined ? {} : { workspaceRoot } }) };
       if (name === 'ptcRuntime') return runtime;
+      if (name === 'subagents') return subagents;
       return undefined;
     },
     logger: {
@@ -886,16 +887,36 @@ describe('wait_agent program timeouts', () => {
     };
   }
 
-  it('loops past timedOut inside a program', async () => {
-    const h = harness();
+  it('loops past timedOut inside a program while another subagent is live', async () => {
+    const h = harness({
+      subagents: {
+        capacityOf: () => ({ running: 1, limit: 8 }),
+        rootOf: caller => caller,
+      },
+    });
     apply(h.ctx, undefined);
     const { definition, calls } = fakeWaitAgent([
       { timedOut: true }, { timedOut: true }, { timedOut: false },
     ]);
-    const exec = programWait(definition);
+    const exec = programWait(definition, { agent: { id: 'root' } });
     await h.run('tools/execute', exec);
     assert.deepEqual(await definition.execute(exec.arguments, exec), { timedOut: false });
     assert.equal(calls(), 3);
+  });
+
+  it('keeps the official timeout when no other subagent is live', async () => {
+    const h = harness({
+      subagents: {
+        capacityOf: () => ({ running: 0, limit: 8 }),
+        rootOf: caller => caller,
+      },
+    });
+    apply(h.ctx, undefined);
+    const { definition, calls } = fakeWaitAgent([{ timedOut: true }, { timedOut: false }]);
+    const exec = programWait(definition, { agent: { id: 'root' } });
+    await h.run('tools/execute', exec);
+    assert.deepEqual(await definition.execute(exec.arguments, exec), { timedOut: true });
+    assert.equal(calls(), 1);
   });
 
   it('leaves a native wait_agent call alone', async () => {

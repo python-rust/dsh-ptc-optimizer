@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { WAIT_AGENT_NAME, createWaitAgentUnbounded } from '../lib/wait-agent.js';
+import { WAIT_AGENT_NAME, createWaitAgentUnbounded, hasLiveSubagent } from '../lib/wait-agent.js';
 
 /** A wait definition whose execute yields the given results in order. */
 function waitDefinition(results) {
@@ -26,7 +26,7 @@ describe('unbounded wait_agent', () => {
     const { definition, calls } = waitDefinition([
       { timedOut: true }, { timedOut: true }, { timedOut: false },
     ]);
-    const waits = createWaitAgentUnbounded();
+    const waits = createWaitAgentUnbounded({ hasLiveSubagent: () => true });
     waits.wrap(definition);
     const args = { timeout_ms: 180000 };
     const exec = programCall();
@@ -34,6 +34,67 @@ describe('unbounded wait_agent', () => {
     assert.equal(calls.length, 3);
     assert.equal(calls.every(call => call.args === args), true, 'the recorded arguments are passed through');
     assert.equal(calls.every(call => call.exec === exec), true, 'each attempt uses the same execution');
+    waits.dispose();
+  });
+
+  it('keeps the official timeout when no other subagent is live', async () => {
+    const { definition, calls } = waitDefinition([{ timedOut: true }, { timedOut: false }]);
+    const waits = createWaitAgentUnbounded({ hasLiveSubagent: () => false });
+    waits.wrap(definition);
+    assert.deepEqual(await definition.execute({ timeout_ms: 180000 }, programCall()), { timedOut: true });
+    assert.equal(calls.length, 1);
+    waits.dispose();
+  });
+
+  it('uses the official timeout when no live-subagent check is supplied', async () => {
+    const { definition, calls } = waitDefinition([{ timedOut: true }, { timedOut: false }]);
+    const waits = createWaitAgentUnbounded();
+    waits.wrap(definition);
+    assert.deepEqual(await definition.execute({ timeout_ms: 180000 }, programCall()), { timedOut: true });
+    assert.equal(calls.length, 1);
+    waits.dispose();
+  });
+
+  it('rechecks live subagents after every timeout', async () => {
+    let checks = 0;
+    const { definition, calls } = waitDefinition([{ timedOut: true }, { timedOut: true }, { timedOut: false }]);
+    const waits = createWaitAgentUnbounded({
+      hasLiveSubagent: () => {
+        checks += 1;
+        return checks === 1;
+      },
+    });
+    waits.wrap(definition);
+    assert.deepEqual(await definition.execute({ timeout_ms: 180000 }, programCall()), { timedOut: true });
+    assert.equal(calls.length, 2);
+    assert.equal(checks, 2);
+    waits.dispose();
+  });
+
+  it('does not check for live subagents after new input arrives', async () => {
+    let checks = 0;
+    const { definition, calls } = waitDefinition([{ timedOut: false }]);
+    const waits = createWaitAgentUnbounded({
+      hasLiveSubagent: () => {
+        checks += 1;
+        return true;
+      },
+    });
+    waits.wrap(definition);
+    assert.deepEqual(await definition.execute({ timeout_ms: 180000 }, programCall()), { timedOut: false });
+    assert.equal(calls.length, 1);
+    assert.equal(checks, 0);
+    waits.dispose();
+  });
+
+  it('treats a failing live-subagent check as no live subagent', async () => {
+    const { definition, calls } = waitDefinition([{ timedOut: true }, { timedOut: false }]);
+    const waits = createWaitAgentUnbounded({
+      hasLiveSubagent: () => { throw new Error('subagent tree unavailable'); },
+    });
+    waits.wrap(definition);
+    assert.deepEqual(await definition.execute({ timeout_ms: 180000 }, programCall()), { timedOut: true });
+    assert.equal(calls.length, 1);
     waits.dispose();
   });
 
@@ -57,7 +118,7 @@ describe('unbounded wait_agent', () => {
         throw new Error('cancelled');
       },
     };
-    const waits = createWaitAgentUnbounded();
+    const waits = createWaitAgentUnbounded({ hasLiveSubagent: () => true });
     waits.wrap(definition);
     await assert.rejects(() => definition.execute({}, programCall()), /cancelled/);
     assert.equal(count, 2);
@@ -75,7 +136,7 @@ describe('unbounded wait_agent', () => {
       },
     };
     const exec = programCall();
-    const waits = createWaitAgentUnbounded();
+    const waits = createWaitAgentUnbounded({ hasLiveSubagent: () => true });
     waits.wrap(definition);
     assert.deepEqual(await definition.execute({}, exec), { timedOut: true });
     assert.equal(count, 1);
@@ -119,7 +180,7 @@ describe('unbounded wait_agent', () => {
         return { timedOut: false };
       },
     };
-    waits = createWaitAgentUnbounded();
+    waits = createWaitAgentUnbounded({ hasLiveSubagent: () => true });
     waits.wrap(definition);
     assert.deepEqual(await definition.execute({}, programCall()), { timedOut: true });
     assert.equal(count, 1);
@@ -132,5 +193,43 @@ describe('unbounded wait_agent', () => {
     waits.wrap(definition);
     assert.equal(definition.execute, original);
     waits.dispose();
+  });
+});
+
+describe('live subagent check', () => {
+  const root = { id: 'root' };
+  const child = { id: 'child' };
+
+  function context(running, rootOf) {
+    return {
+      get(name) {
+        if (name !== 'subagents') return undefined;
+        return {
+          capacityOf: () => ({ running, limit: 16 }),
+          rootOf,
+        };
+      },
+    };
+  }
+
+  it('finds another live subagent for the root', () => {
+    assert.equal(hasLiveSubagent(context(1, agent => agent), root), true);
+    assert.equal(hasLiveSubagent(context(0, agent => agent), root), false);
+  });
+
+  it('subtracts a child caller\'s own capacity slot', () => {
+    assert.equal(hasLiveSubagent(context(1, () => root), child), false);
+    assert.equal(hasLiveSubagent(context(2, () => root), child), true);
+  });
+
+  it('reports no live subagent when the service is missing or failing', () => {
+    assert.equal(hasLiveSubagent({ get: () => undefined }, root), false);
+    assert.equal(hasLiveSubagent({ get: () => ({}) }, root), false);
+    assert.equal(hasLiveSubagent({ get: () => { throw new Error('unavailable'); } }, root), false);
+    assert.equal(hasLiveSubagent(undefined, root), false);
+    assert.equal(hasLiveSubagent(root, undefined), false);
+    assert.equal(hasLiveSubagent({
+      get: () => ({ capacityOf: () => { throw new Error('tree unavailable'); }, rootOf: agent => agent }),
+    }, root), false);
   });
 });
