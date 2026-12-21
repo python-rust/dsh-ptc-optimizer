@@ -143,13 +143,41 @@ describe('notesFor', () => {
     assert.equal(notesFor({ text: 'Error: queries must contain at most 10 things' }).length, 0, 'another shape gets no claim');
   });
 
-  it('explains the memory_write field name when the validation error still reaches the result', () => {
-    const text = 'Error executing tool memory_write: 1 validation error for memory_writeArguments\ncontent\n  Field required [type=missing]';
-    const notes = notesFor({ text });
-    assert.equal(notes.length, 1);
-    assert.match(notes[0], /requires its value in `content`/);
-    assert.match(notes[0], /not a declared field/);
-    assert.equal(notesFor({ text: 'Error executing tool memory_write: 1 validation error for memory_writeArguments\nproject\n  Field required [type=missing]' }).length, 0);
+  it('names memory_write_team for both current and historical missing-content errors', () => {
+    for (const tool of ['memory_write_team', 'memory_write']) {
+      const error = `Error executing tool ${tool}: 1 validation error for ${tool}Arguments`;
+      const notes = notesFor({ text: error + '\ncontent\n  Field required [type=missing]' });
+      assert.equal(notes.length, 1, tool);
+      assert.match(notes[0], /`memory_write_team` tool requires its value in `content`/);
+      assert.match(notes[0], /`text` is not a declared field/);
+      const text = `1 validation error for ${tool}Arguments\ncontent\n  Field required`;
+      for (const name of [undefined, tool, `mcp__memory__${tool}`]) {
+        assert.deepEqual(notesFor({ name, text }), notes, name);
+      }
+      const forwarded = `ToolCallError: Error executing tool ${tool}: ${text}`;
+      assert.deepEqual(notesFor({ name: 'run_code', text: forwarded }), notes);
+      assert.equal(notesFor({ text: error + '\nproject\n  Field required [type=missing]' }).length, 0, tool);
+    }
+  });
+
+  it('rejects a team write hint when the direct call disagrees with the validation class', () => {
+    for (const [tool, other] of [['memory_write_team', 'memory_write'], ['memory_write', 'memory_write_team']]) {
+      const text = `1 validation error for ${tool}Arguments\ncontent\n  Field required`;
+      for (const name of ['memory_write_private', 'mcp__memory__memory_write_private', 'other', other, `mcp__memory__${other}`]) {
+        assert.deepEqual(notesFor({ name, text }), [], name);
+      }
+    }
+  });
+
+  it('does not suggest a team write for unrelated validation errors', () => {
+    for (const error of [
+      'validation error for memory_write_privateArguments\ncontent',
+      'validation error for memory_write_teamArgumentsExtra\ncontent',
+      'validation error for memory_write_teamArguments\nother_content',
+      'Error executing tool other: 1 validation error for memory_write_teamArguments\ncontent',
+    ]) {
+      assert.equal(notesFor({ text: error + '\n  Field required [type=missing]' }).length, 0, error);
+    }
   });
 
   it('explains inline flags rejected by the JavaScript regex parser', () => {

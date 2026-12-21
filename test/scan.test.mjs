@@ -102,14 +102,24 @@ describe('classify', () => {
     assert.match(bare.note, /split/);
   });
 
-  it('marks a memory_write validation error as handled, because text is repaired to content', () => {
+  it('handles team write validation errors under the current and historical names', () => {
+    for (const tool of ['memory_write_team', 'memory_write']) {
+      const message = `Error executing tool ${tool}: 1 validation error for ${tool}Arguments`;
+      for (const prefix of ['subcall | Error: ', 'result | Error: code run failed (exception): ToolCallError: ']) {
+        const verdict = classify(prefix + message);
+        assert.equal(verdict.status, 'handled', prefix + message);
+        assert.match(verdict.note, /text.*content/);
+      }
+    }
+  });
+
+  it('leaves private writes and mismatched team write validation signatures open', () => {
     for (const key of [
-      'subcall | Error: Error executing tool memory_write: 1 validation error for memory_writeArguments',
-      'result | Error: code run failed (exception): ToolCallError: Error executing tool memory_write: 1 validation error for memory_writeArguments',
+      'subcall | Error: Error executing tool memory_write_private: 1 validation error for memory_write_privateArguments',
+      'subcall | Error: Error executing tool memory_write_team: 1 validation error for memory_writeArguments',
+      'subcall | Error: Error executing tool memory_write_team: 1 validation error for memory_write_teamArgumentsExtra',
     ]) {
-      const verdict = classify(key);
-      assert.equal(verdict.status, 'handled');
-      assert.match(verdict.note, /text.*content/);
+      assert.equal(classify(key).status, 'open', key);
     }
   });
 
@@ -310,6 +320,7 @@ describe('classify', () => {
   it('ignores unknown tools, missing skills, and memory-server refusals', () => {
     for (const key of [
       "result | Error: Unknown tool: 'get_bank'",
+      // Historical sessions can predate the registration of this tool.
       'subcall | Error: Unknown tool: memory_write_team',
       'result | Error: code run failed (exception): ToolCallError: Unknown tool: memory_write_team',
       'subcall | Error: skill "hindsight-team-memory" is unknown or no longer available',

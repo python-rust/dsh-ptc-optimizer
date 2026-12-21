@@ -553,10 +553,10 @@ describe('syntax pre-flight', () => {
     assert.equal(exec.arguments.description, 'Run `git status --short`');
   });
 
-  it('renames a memory_write text argument to content before dispatch', async () => {
-    const h = harness({ definitions: { mcp__memory__memory_write: { name: 'mcp__memory__memory_write', parameters: { type: 'object', required: ['project', 'content'], properties: { project: { type: 'array', items: { type: 'string' } }, content: { type: 'string' } } } } } });
+  it('renames a memory_write_team text argument to content before dispatch', async () => {
+    const h = harness({ definitions: { mcp__memory__memory_write_team: { name: 'mcp__memory__memory_write_team', parameters: { type: 'object', required: ['project', 'content'], properties: { project: { type: 'array', items: { type: 'string' } }, content: { type: 'string' } } } } } });
     apply(h.ctx, undefined);
-    const exec = await h.run('tools/pre-execute', { name: 'mcp__memory__memory_write', callId: 'mw1', arguments: { project: ['general'], text: 'a fact' } });
+    const exec = await h.run('tools/pre-execute', { name: 'mcp__memory__memory_write_team', callId: 'mw1', arguments: { project: ['general'], text: 'a fact' } });
     assert.deepEqual(exec.arguments, { project: ['general'], content: 'a fact' });
     const decision = await h.post(exec, { isError: false, content: [{ type: 'text', text: 'ok' }] });
     assert.match(decision.content.at(-1).text, /supplied as `content`/);
@@ -666,15 +666,15 @@ describe('syntax pre-flight', () => {
     assert.match(decision.feedback[0].text, /Split the list into calls/);
   });
 
-  it('names the memory_write field when its validation error still reaches the result', async () => {
+  it('names the memory_write_team field when its validation error still reaches the result', async () => {
     const h = harness();
     apply(h.ctx, undefined);
     const decision = await h.post(
-      { name: 'mcp__memory__memory_write', callId: 'mw-fail', arguments: { project: ['general'], text: 'a fact' } },
-      { isError: true, content: [{ type: 'text', text: 'Error executing tool memory_write: 1 validation error for memory_writeArguments\ncontent\n  Field required [type=missing]' }] },
+      { name: 'mcp__memory__memory_write_team', callId: 'mw-fail', arguments: { project: ['general'], text: 'a fact' } },
+      { isError: true, content: [{ type: 'text', text: 'Error executing tool memory_write_team: 1 validation error for memory_write_teamArguments\ncontent\n  Field required [type=missing]' }] },
     );
     assert.equal(decision.kind, 'block');
-    assert.match(decision.feedback[0].text, /requires its value in `content`/);
+    assert.match(decision.feedback[0].text, /`memory_write_team` tool requires its value in `content`/);
   });
 
   it('explains the regex construct ripgrep rejected', async () => {

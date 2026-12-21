@@ -97,7 +97,7 @@ describe('repairArguments', () => {
 
 describe('repairArguments field aliases', () => {
   const memoryWrite = {
-    name: 'mcp__memory__memory_write',
+    name: 'mcp__memory__memory_write_team',
     parameters: {
       type: 'object',
       required: ['project', 'content'],
