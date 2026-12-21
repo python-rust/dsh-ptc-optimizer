@@ -301,4 +301,133 @@ describe('installRetainedEnvironmentRecovery', () => {
     assert.deepEqual(runtime.released, [owner]);
     assert.equal(runtime.runs, 1);
   });
+
+  it('does not retry when the scope rejects the release result', async () => {
+    const owner = {};
+    const runtime = runtimeWith((spec, count) => {
+      if (count === 1) throw policyConflict();
+      return { ok: true };
+    });
+    let checks = 0;
+    let recovered = 0;
+    const restore = installRetainedEnvironmentRecovery(runtime, {
+      isRootRun: () => true,
+      stillInScope: () => { checks += 1; return false; },
+      onRecovered: () => { recovered += 1; },
+    });
+    await assert.rejects(runtime.run({ stateOwner: owner, signal: new AbortController().signal }), /release the retained environment/);
+    assert.equal(checks, 1);
+    assert.equal(runtime.runs, 1);
+    assert.deepEqual(runtime.released, [owner]);
+    assert.equal(recovered, 0);
+    restore();
+  });
+
+  it('delegates one eligible root run to the question-wait runner around recovery', async () => {
+    const owner = {};
+    const releasedOwners = [];
+    const seenThis = [];
+    const seenSpecs = [];
+    let runs = 0;
+    const runtime = {
+      retainsState: true,
+      async release(released) { releasedOwners.push(released); },
+      async run(spec) {
+        seenThis.push(this);
+        seenSpecs.push(spec);
+        runs += 1;
+        if (runs === 1) throw policyConflict();
+        return { ok: true };
+      },
+    };
+    const original = { stateOwner: owner, signal: new AbortController().signal, program: 'program' };
+    const copy = { ...original, timeoutMs: null };
+    const received = [];
+    const scopes = [];
+    const recovered = [];
+    installRetainedEnvironmentRecovery(runtime, {
+      onRecovered: value => recovered.push(value),
+      isRootRun: spec => { scopes.push(spec); return spec === original; },
+      questionWait: (spec, invoke) => { received.push(spec); return invoke(copy); },
+      isQuestionWaitAllowed: spec => spec === original,
+    });
+    const patched = runtime.run;
+    const receiver = { marker: 'caller receiver' };
+    assert.deepEqual(await patched.call(receiver, original), { ok: true });
+    assert.deepEqual(received, [original], 'the runner receives the original spec once');
+    assert.deepEqual(scopes, [original], 'recovery checks the original spec, not the runtime copy');
+    assert.equal(runs, 2);
+    assert.deepEqual(seenSpecs, [copy, copy], 'the initial run and the retry reuse one runtime copy');
+    assert.deepEqual(seenThis, [receiver, receiver], 'the underlying run keeps its original receiver');
+    assert.deepEqual(releasedOwners, [owner]);
+    assert.deepEqual(recovered, [owner]);
+    assert.deepEqual(Object.keys(original).sort(), ['program', 'signal', 'stateOwner'], 'the original spec is not modified');
+  });
+
+  it('keeps the native run path when the question-wait gate denies or is absent', async () => {
+    for (const options of [
+      { questionWait: () => { throw new Error('must not run'); }, isQuestionWaitAllowed: () => false },
+      { questionWait: () => { throw new Error('must not run'); }, isQuestionWaitAllowed: () => { throw new Error('context gone'); } },
+      { questionWait: () => { throw new Error('must not run'); } },
+      { isQuestionWaitAllowed: () => true },
+    ]) {
+      const seen = [];
+      const runtime = runtimeWith((spec, count) => {
+        seen.push(spec);
+        if (count === 1) throw policyConflict();
+        return { ok: true };
+      });
+      installRetainedEnvironmentRecovery(runtime, { isRootRun: () => true, ...options });
+      const spec = { stateOwner: {} };
+      assert.deepEqual(await runtime.run(spec), { ok: true });
+      assert.equal(seen.length, 2);
+      assert.equal(seen[0], spec);
+      assert.equal(seen[1], spec);
+    }
+  });
+
+  it('checks the original spec cancellation during question-wait recovery', async () => {
+    const controller = new AbortController();
+    const owner = {};
+    const runtime = runtimeWith(() => { throw policyConflict(); }, {
+      async release(released) {
+        runtime.released.push(released);
+        controller.abort();
+      },
+    });
+    const original = { stateOwner: owner, signal: controller.signal, program: 'program' };
+    const copy = { stateOwner: owner, signal: new AbortController().signal, program: 'program', timeoutMs: null };
+    const runnerCalls = [];
+    const recovered = [];
+    installRetainedEnvironmentRecovery(runtime, {
+      onRecovered: value => recovered.push(value),
+      questionWait: (spec, invoke) => { runnerCalls.push(spec); return invoke(copy); },
+      isQuestionWaitAllowed: () => true,
+    });
+    await assert.rejects(runtime.run(original), /release the retained environment/);
+    assert.deepEqual(runnerCalls, [original]);
+    assert.equal(runtime.runs, 1, 'an abort of the original signal still blocks the retry');
+    assert.deepEqual(runtime.released, [owner]);
+    assert.deepEqual(recovered, []);
+  });
+
+  it('refreshes question-wait callbacks on an existing wrapper', async () => {
+    const runtime = runtimeWith(() => ({ ok: true }));
+    const original = runtime.run;
+    const restoreFirst = installRetainedEnvironmentRecovery(runtime, {
+      questionWait: () => ({ runner: 'first' }),
+      isQuestionWaitAllowed: () => true,
+    });
+    const patched = runtime.run;
+    const restoreSecond = installRetainedEnvironmentRecovery(runtime, {
+      questionWait: () => ({ runner: 'second' }),
+      isQuestionWaitAllowed: () => true,
+    });
+    assert.equal(runtime.run, patched, 'a second owner refreshes callbacks without stacking');
+    assert.deepEqual(await runtime.run({}), { runner: 'second' });
+    restoreFirst();
+    assert.equal(runtime.run, patched);
+    restoreSecond();
+    assert.equal(runtime.run, original);
+  });
 });

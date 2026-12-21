@@ -139,6 +139,7 @@ describe('argument validation', () => {
       { name: 'AutoReviewDeniedError', code: 'AUTO_REVIEW_DENIED' },
       { name: 'AutoReviewFailedError', code: 'AUTO_REVIEW_FAILED' },
       { name: 'SandboxEscalationError', code: 'SANDBOX_ESCALATION_REJECTED' },
+      { name: 'PolicyError', code: 'POLICY_DENY' },
       { name: 'McpToolError', code: 'MCP_SERVER_UNAVAILABLE' },
     ]) {
       const result = fail(text, { info });
@@ -222,12 +223,61 @@ describe('argument validation', () => {
     assert.equal(ctx.getCalls.includes('sandboxPolicy'), false, 'schema advice does not probe the workspace');
   });
 
+  it('keeps validation diagnosis when refusal wording appears alongside a validation identity', () => {
+    const ctx = makeCtx({ root });
+    const text = 'invalid arguments: missing required property "file_path"; permission denied';
+    for (const info of [
+      { name: 'ToolArgsError', code: 'INVALID_ARGS' },
+      { name: 'ValidationError', code: 'VALIDATION_REJECTED' },
+    ]) {
+      const result = fail(text, { info });
+      const diagnosis = diagnoseFailure(ctx, { ...exec('read', {}), definition: readDefinition }, result, config());
+      assert.equal(diagnosis?.category, 'arguments', JSON.stringify(info));
+      assert.match(diagnosis.message, /missing required field `file_path`/);
+    }
+    assert.equal(ctx.getCalls.includes('sandboxPolicy'), false, 'schema advice does not probe the workspace');
+  });
+
   it('gates schema advice on argRepair without suppressing usage hints', () => {
     const ctx = makeCtx({ root });
     const result = fail('invalid arguments: missing required property "file_path"', { info: 'INVALID_ARGS' });
     assert.equal(diagnoseFailure(ctx, { ...exec('read', {}), definition: readDefinition }, result, config({ argRepair: false })), undefined);
     const noArgs = diagnoseFailure(ctx, exec('run_code', { code: 'const x = 1;' }), fail('code run failed (exception): ToolCallError: binding arguments must be lossless JSON'), config({ argRepair: false }));
     assert.equal(noArgs.category, 'usage');
+  });
+});
+
+describe('cancellation priority', () => {
+  it('checks exec.signal before validation, host lookup, or local evidence on a direct call', () => {
+    const ctx = makeCtx({ root });
+    const aborted = AbortSignal.abort('stop');
+    const validationText = 'invalid arguments: missing required property "file_path"';
+    const validation = fail(validationText, { info: { name: 'ToolArgsError', code: 'INVALID_ARGS' } });
+    assert.equal(
+      diagnoseFailure(ctx, { ...exec('read', {}), definition: readDefinition, signal: aborted }, validation, config()),
+      undefined,
+    );
+    const missingText = 'cannot read "src/gateway/nope.ts": not found';
+    assert.equal(
+      diagnoseFailure(ctx, { ...exec('read', { file_path: 'src/gateway/nope.ts' }), signal: aborted }, fail(missingText), config()),
+      undefined,
+    );
+    assert.deepEqual(ctx.getCalls, [], 'a cancelled call is checked before any host lookup');
+  });
+
+  it('checks the child call signal before using its failure as evidence', () => {
+    const ctx = makeCtx({ root });
+    const result = fail('invalid arguments: missing required property "file_path"', {
+      info: { name: 'ToolArgsError', code: 'INVALID_ARGS' },
+    });
+    const child = {
+      ...exec('read', {}),
+      definition: readDefinition,
+      parent: { token: Symbol('root') },
+      signal: AbortSignal.abort('stop'),
+    };
+    assert.equal(diagnoseFailure(ctx, child, result, config()), undefined);
+    assert.deepEqual(ctx.getCalls, []);
   });
 });
 
@@ -289,11 +339,132 @@ describe('syntax evidence', () => {
     assert.equal(diagnoseFailure(ctx, exec('run_code', { code: 'const x = 1 + 1;' }), result, config()), undefined);
   });
 
-  it('lets reparse diagnose invalid TypeScript despite a runtime-style message', () => {
+  it('does not reparse a program whose failure already proves it ran', () => {
+    for (const message of [
+      'code run failed (exception): TypeError: x is not a function',
+      'code run failed (exception): ToolCallError: child failed',
+      'code run failed (exception): something failed\n    at run (program.ts:1:1)',
+      "code run failed (exception): Unexpected token '<', '<html>' is not valid JSON",
+      'code run failed (exception): Error: boom',
+    ]) {
+      const ctx = makeCtx({ root });
+      assert.equal(diagnoseFailure(ctx, exec('run_code', { code: adjacent }), fail(message), config()), undefined, message);
+      assert.equal(ctx.getCalls.includes('ptcRuntime'), false, 'runtime evidence is classified before consulting the runtime');
+    }
+  });
+
+  it('still diagnoses a real parse failure when captured output mentions a runtime error', () => {
     const ctx = makeCtx({ root });
-    const result = fail('code run failed (exception): TypeError: x is not a function');
+    const result = fail('code run failed (exception): Expression expected\nCaptured output:\nTypeError: x is not a function');
     const diagnosis = diagnoseFailure(ctx, exec('run_code', { code: adjacent }), result, config());
     assert.equal(diagnosis?.category, 'syntax');
+  });
+
+  it('explains unsupported TypeScript erasure without locating or guessing a candidate', () => {
+    const ctx = makeCtx({ root });
+    const diagnosis = diagnoseFailure(
+      ctx,
+      exec('run_code', { code: 'enum Mode { A }' }),
+      fail('code run failed (exception): TypeScript enum is not supported in strip-only mode'),
+      config(),
+    );
+    assert.equal(diagnosis?.category, 'syntax');
+    assert.equal(diagnosis.action, 'suggested');
+    assert.match(diagnosis.message, /ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX/);
+    assert.match(diagnosis.message, /cannot erase in strip-only mode/);
+    assert.doesNotMatch(diagnosis.message, /line \d+|candidate edit|reparses the whole program/);
+    const stacked = makeCtx({ root });
+    const explicit = diagnoseFailure(
+      stacked,
+      exec('run_code', { code: 'enum Mode { A }' }),
+      fail('code run failed (exception): SyntaxError [ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX]: TypeScript enum is not supported in strip-only mode\n    at parse (worker.ts:1:1)'),
+      config(),
+    );
+    assert.equal(explicit?.category, 'syntax');
+    assert.match(explicit.message, /cannot erase in strip-only mode/);
+  });
+
+  it('keeps the JSON and binding usage hints without reparsing an executed program', () => {
+    const ctx = makeCtx({ root });
+    const program = adjacent + '\nconst a = await tools.web_fetch({ url: "https://example.test/api" }); const j = JSON.parse(a.body.content);';
+    const json = diagnoseFailure(
+      ctx,
+      exec('run_code', { code: program }),
+      fail("code run failed (exception): SyntaxError: Unexpected token '<', '<html></html>' is not valid JSON"),
+      config(),
+    );
+    assert.equal(json?.category, 'usage');
+    assert.match(json.message, /HTML/);
+    assert.equal(ctx.getCalls.includes('ptcRuntime'), false);
+    const bindingCtx = makeCtx({ root });
+    const binding = diagnoseFailure(
+      bindingCtx,
+      exec('run_code', { code: adjacent }),
+      fail('code run failed (exception): ToolCallError: binding arguments must be lossless JSON'),
+      config(),
+    );
+    assert.equal(binding?.category, 'usage');
+    assert.match(binding.message, /If the argument was omitted/);
+    assert.equal(bindingCtx.getCalls.includes('ptcRuntime'), false);
+  });
+
+  it('does not report a line before the program starts for a first-line stray quote', () => {
+    const ctx = makeCtx({ root });
+    const backslash = String.fromCharCode(92);
+    const code = 'foo(' + backslash + '"ok' + backslash + '");';
+    const result = fail('code run failed (exception): Expected unicode escape');
+    const diagnosis = diagnoseFailure(ctx, exec('run_code', { code }), result, config());
+    assert.equal(diagnosis?.category, 'syntax');
+    assert.doesNotMatch(diagnosis.message, /line 0/);
+    assert.match(diagnosis.message, /clue, not a parser position/);
+    assert.doesNotMatch(diagnosis.message, /left open|unclosed string/);
+  });
+
+  it('does not use captured output or quoted tool text as hint evidence', () => {
+    const ctx = makeCtx({ root, toolLookup: name => name === 'read' ? readDefinition : undefined });
+    const program = 'const a = await tools.web_fetch({ url: "https://example.test/api" }); const j = JSON.parse(a.body.content);';
+    const captured = 'code run failed (exception): TypeError: x is not a function\nCaptured output:\n'
+      + 'Error: old_string matched 17 times\n'
+      + 'Error: grep pattern rejected by ripgrep: unclosed character class\n'
+      + 'Error: invalid arguments: queries must contain at most 10 queries\n'
+      + 'Error: ToolCallError: binding arguments must be lossless JSON';
+    assert.equal(diagnoseFailure(ctx, exec('run_code', { code: 'const x = 1;' }), fail(captured), config()), undefined);
+    for (const message of [
+      'code run failed (exception): Error: wrapped: grep pattern rejected by ripgrep: unclosed character class',
+      'code run failed (exception): Error: wrapped: invalid arguments: queries must contain at most 10 queries',
+      'code run failed (exception): Error: wrapped: ToolCallError: binding arguments must be lossless JSON',
+      "code run failed (exception): Error: wrapped: SyntaxError: Unexpected token '<', '<html></html>' is not valid JSON",
+      'code run failed (exception): Error: wrapped: TypeError: tools.read is not a function',
+    ]) {
+      assert.equal(diagnoseFailure(ctx, exec('run_code', { code: program }), fail(message), config()), undefined, message);
+    }
+  });
+
+  it('explains a real static import parser failure, but not its quoted form', () => {
+    const code = 'import fs from "node:fs";';
+    const ctx = makeCtx({ root, runtime: { language: 'typescript', programFormat: 'scoped-repl' } });
+    const stack = 'code run failed (exception): /virtual/original/.ptc-repl-1.js:1\n' + code
+      + '\n^\n\nSyntaxError: \'import\' and \'export\' may appear only with \'sourceType: module\'';
+    const real = diagnoseFailure(ctx, exec('run_code', { code }), fail(stack), config());
+    assert.equal(real?.category, 'usage');
+    assert.match(real.message, /static `import` cannot appear/);
+    const wrapped = "code run failed (exception): Error: wrapped: SyntaxError: 'import' and 'export' may appear only with 'sourceType: module'";
+    assert.equal(diagnoseFailure(ctx, exec('run_code', { code }), fail(wrapped), config()), undefined);
+  });
+
+  it('still diagnoses an exactly matched child exec from the root failure', () => {
+    const ctx = makeCtx({ root });
+    const child = { ...exec('grep', { pattern: 'x', path: 'src' }), parent: { token: Symbol('parent') } };
+    const result = fail('code run failed (exception): ToolCallError: grep search failed (exit 2): rg: the literal "'
+      + String.fromCharCode(92) + 'n" is not allowed in a regex\n\nConsider enabling multiline mode with the --multiline flag (or -U for short).');
+    const diagnosis = diagnoseFailure(ctx, child, result, config());
+    assert.equal(diagnosis?.category, 'usage');
+    assert.match(diagnosis.message, /without multiline mode/);
+    const read = { ...exec('read', { file_path: 'src/gateway/nope.ts' }), parent: { token: Symbol('parent') } };
+    const missing = fail('code run failed (exception): ToolCallError: cannot read "src/gateway/nope.ts": not found', { info: { name: 'CodeRunFailedError', code: 'CODE_RUN_FAILED' } });
+    const path = diagnoseFailure(ctx, read, missing, config());
+    assert.equal(path?.category, 'path');
+    assert.match(path.message, /does not exist/);
   });
 
   it('diagnoses real DSH parse messages that do not mention SyntaxError', () => {

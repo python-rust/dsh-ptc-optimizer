@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "PTC 调用优化器",
-    "description": "对可识别的失败 PTC 工具调用或 run_code 程序至多补一条诊断。在插件页启用后自动生效；不新增工具或面板，不发起网络请求，也不增加模型请求。默认在执行前不改动任何东西：参数、程序、权限和超时保持原样，不发起重试，失败保持失败。每条诊断带紧凑标记，标明类别（arguments、syntax、path、anchor、runtime、usage）和动作：suggested 表示建议，candidate 表示已验证但未执行的影子候选，recovered 只表示显式开启的兼容设置真正释放了保留环境且重试后的调用返回正常。标记不携带原始值，计数也不代表成功率。兼容开关默认关闭：recoverEnvironment、unboundedInteractive 和 ptcNoArgs 见 README；启用 ptcNoArgs 后禁用插件可能排空共享运行时。插件不会批准升权，也不会放宽权限。它可能读取调用涉及的本地文件以给出路径、锚点或目录证据；禁用后会停用钩子和诊断。",
+    "description": "对可识别的失败的直接或外层 PTC 工具调用或 run_code 程序至多补一条诊断，不改写调用、参数、权限或原始 resolve 结果中的限制。在插件页启用后自动生效；不新增工具或面板，不发起网络请求，也不增加模型请求。子调用结果和程序可见错误绝不会被改动；子失败只有通过唯一、精确的未捕获错误关联，才会在外层结果上诊断。默认开启 waitForUser：对于预算有限且请求中有真实 ask_user_question 绑定的合格根 run_code 调用，执行预算在真实的 ask_user_question 工具调度期间（包括其参数校验阶段）暂停，并在该调用结算时结束，即使显式设置了 timeoutMs。参数校验拒绝请求时暂停立即解除；排队和普通执行仍计入，剩余时间和子调用限额照常生效，已调度的提问调用期间发生的外部取消立即生效。旧兼容开关 recoverEnvironment、unboundedInteractive 和 ptcNoArgs 仍默认关闭，见 README；只有 waitForUser: false 且这三项全关时才是纯诊断。每条诊断带紧凑标记，标明类别（arguments、syntax、path、anchor、runtime、usage）和动作：suggested 表示建议，candidate 表示已验证但未执行的影子候选，recovered 只表示显式开启的兼容设置真正释放了保留环境且重试后的调用返回成功结果。标记不携带原始值，计数也不代表成功率、帮助率或修复率。插件不会批准升权，也不会放宽权限。它可能读取调用涉及的本地文件以给出路径、锚点或目录证据；禁用后会停用钩子、诊断和运行时能力，共享运行时状态在没有实例需要时释放。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

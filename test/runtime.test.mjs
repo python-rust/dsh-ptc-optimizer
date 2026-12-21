@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { DEFAULT_INTERACTIVE_TOOLS } from '../lib/deadline.js';
+import { BOUNDED_MARK, DEFAULT_INTERACTIVE_TOOLS } from '../lib/deadline.js';
 import { ENVIRONMENT_INITIALIZER } from '../lib/ptc-noargs.js';
 import { installRuntime } from '../lib/runtime.js';
+import { SERVICE_ORIGINAL } from '../lib/service-patch.js';
 
 const POLICY_MESSAGE = 'persistent PTC: release the retained environment before changing its sandbox policy';
 
@@ -52,6 +53,12 @@ function dispatch(state, exec, next) {
   return observer(state)(exec, next);
 }
 
+function dispatchChain(states, exec, next) {
+  const handlers = states.map(state => observer(state));
+  const invoke = index => (index >= handlers.length ? next() : handlers[index](exec, () => invoke(index + 1)));
+  return invoke(0);
+}
+
 function interactiveBindings(extra = {}) {
   const fn = async () => ({});
   return [{
@@ -64,6 +71,17 @@ function interactiveBindings(extra = {}) {
 
 function interactiveRequest(program = 'await tools.ask_user_question({ questions: [] })', extra = {}) {
   return { program, bindings: interactiveBindings(), ...extra };
+}
+
+function hostRunCodeRequest(program, {
+  owner, timeoutMs = 500, errorClass = true, discardCompletion = true, global = 'tools',
+} = {}) {
+  const namespace = { global, functions: interactiveBindings()[0].functions };
+  if (errorClass) namespace.errorClass = { name: 'ToolCallError', memberNameProperty: 'toolName' };
+  const request = { program, bindings: [namespace], timeoutMs };
+  if (owner !== undefined) request.stateOwner = owner;
+  if (discardCompletion !== undefined) request.discardCompletion = discardCompletion;
+  return request;
 }
 
 function budgetRuntime({ maxMs = 900000, defaultMs = 120000, timeout = true } = {}) {
@@ -80,6 +98,62 @@ function budgetRuntime({ maxMs = 900000, defaultMs = 120000, timeout = true } = 
   };
   if (timeout) runtime.timeout = { defaultMs, maxMs };
   return runtime;
+}
+
+function observedRuntime() {
+  const runtime = budgetRuntime();
+  runtime.seen = [];
+  runtime.run = async function (spec) {
+    runtime.seen.push(spec);
+    return { output: [] };
+  };
+  return runtime;
+}
+
+function budgetProbeRuntime() {
+  const runtime = budgetRuntime();
+  runtime.seen = [];
+  runtime.run = async function (spec) {
+    runtime.seen.push(spec);
+    const started = Date.now();
+    const budget = await new Promise(resolve => {
+      let settled = false;
+      let nativeTimer;
+      let safetyTimer;
+      const onAbort = () => finish('signal');
+      const cleanup = () => {
+        clearTimeout(nativeTimer);
+        clearTimeout(safetyTimer);
+        spec.signal?.removeEventListener?.('abort', onAbort);
+      };
+      const finish = kind => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(kind);
+      };
+      if (spec.signal?.aborted === true) {
+        finish('signal');
+        return;
+      }
+      spec.signal?.addEventListener?.('abort', onAbort, { once: true });
+      safetyTimer = setTimeout(() => finish('safety'), 1500);
+      if (typeof spec.timeoutMs === 'number' && spec.timeoutMs > 0) {
+        nativeTimer = setTimeout(() => finish('native'), spec.timeoutMs);
+      }
+    });
+    return { output: [], budget, elapsed: Date.now() - started };
+  };
+  return runtime;
+}
+
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function waitForAbort(signal) {
+  if (signal?.aborted === true) return Promise.resolve();
+  return new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
 }
 
 function initializerRuntime(options = {}) {
@@ -1062,7 +1136,7 @@ describe('unboundedInteractive', () => {
     await secondInstall.dispose();
   });
 
-  it('lets a surviving shared instance resume its policy after the other unloads', async () => {
+  it('keeps the shared policy while a surviving instance holds it', async () => {
     const runtime = budgetRuntime({ maxMs: 900000 });
     const original = runtime.resolve;
     const owner = { id: 'owner-shared' };
@@ -1082,11 +1156,14 @@ describe('unboundedInteractive', () => {
     const settings = { unboundedInteractive: true, recoverEnvironment: true };
     const firstInstall = installRuntime(first.ctx, settings);
     const secondInstall = installRuntime(second.ctx, settings);
-    assert.notEqual(runtime.resolve, original);
-    assert.notEqual(runtime.run, originalRun);
+    const wrapper = runtime.resolve;
+    const runWrapper = runtime.run;
+    assert.notEqual(wrapper, original);
+    assert.notEqual(runWrapper, originalRun);
     await secondInstall.dispose();
-    assert.equal(runtime.resolve, original, 'the unloading owner restores the original method');
-    assert.equal(runtime.run, originalRun);
+    assert.equal(runtime.resolve, wrapper, 'the shared resolve wrapper stays while an instance holds it');
+    assert.equal(runtime.run, runWrapper, 'the shared run wrapper stays while an instance holds it');
+    assert.equal(second.state.handlers[0].active, false);
     let spec;
     let result;
     await dispatch(first.state, rootExec(owner, { arguments: { code } }), async () => {
@@ -1098,12 +1175,587 @@ describe('unboundedInteractive', () => {
     assert.deepEqual(result, { output: [] });
     assert.deepEqual(released, [owner]);
     assert.equal(runs, 2);
-    assert.notEqual(runtime.resolve, original, 'the surviving instance re-installs its policy');
-    assert.notEqual(runtime.run, originalRun);
+    assert.equal(runtime.resolve, wrapper);
+    assert.equal(runtime.run, runWrapper);
     await firstInstall.dispose();
     assert.equal(runtime.resolve, original);
     assert.equal(runtime.run, originalRun);
     assert.equal(first.state.handlers[0].active, false);
+  });
+});
+
+describe('shared provider coordination', () => {
+  it('tracks recovery specs without installing the budget wrapper for a recover-only instance', async () => {
+    const runtime = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const originalResolve = runtime.resolve;
+    runtime.retainsState = true;
+    let runs = 0;
+    runtime.release = async () => {};
+    runtime.run = async function run() {
+      runs += 1;
+      if (runs === 1) throw policyConflict();
+      return { output: [] };
+    };
+    const originalRun = runtime.run;
+    const owner = { id: 'recovery-only-owner' };
+    const code = 'await tools.ask_user_question({ questions: [] })';
+    const context = createContext(runtime);
+    const installed = installRuntime(context.ctx, { recoverEnvironment: true });
+    assert.equal(runtime.resolve?.[BOUNDED_MARK], undefined, 'recoverEnvironment must not install the budget wrapper');
+    assert.notEqual(runtime.resolve, originalResolve, 'recovery still records its owning root resolve');
+    assert.notEqual(runtime.run, originalRun);
+    const exec = rootExec(owner, { arguments: { code } });
+    let spec;
+    await dispatch(context.state, exec, async () => {
+      spec = runtime.resolve({ program: code, bindings: interactiveBindings(), stateOwner: owner, signal: new AbortController().signal });
+      await runtime.run(spec);
+      return { isError: false };
+    });
+    assert.equal(spec.timeoutMs, 20000);
+    assert.equal(runs, 2);
+    assert.equal(installed.takeRecovery(exec), true);
+    await installed.dispose();
+    assert.equal(runtime.resolve, originalResolve);
+    assert.equal(runtime.run, originalRun);
+  });
+
+  it('keeps the unbounded budget when another shared instance enables only recovery', async () => {
+    const runtime = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const originalResolve = runtime.resolve;
+    runtime.retainsState = true;
+    const released = [];
+    let runs = 0;
+    runtime.release = async owner => { released.push(owner); };
+    runtime.run = async function run() {
+      runs += 1;
+      if (runs === 1) throw policyConflict();
+      return { output: [] };
+    };
+    const originalRun = runtime.run;
+    const a = createContext(runtime);
+    const b = createContext(runtime);
+    const aInstall = installRuntime(a.ctx, { unboundedInteractive: true });
+    const sharedResolve = runtime.resolve;
+    assert.notEqual(sharedResolve, originalResolve);
+    const bInstall = installRuntime(b.ctx, { recoverEnvironment: true });
+    assert.equal(runtime.resolve, sharedResolve, 'a recover-only instance keeps the existing resolve wrapper');
+    assert.notEqual(runtime.run, originalRun);
+
+    const ownerB = { id: 'b-owner' };
+    const code = 'await tools.ask_user_question({ questions: [] })';
+    const execB = rootExec(ownerB, { arguments: { code } });
+    let specB;
+    let resultB;
+    await dispatch(b.state, execB, async () => {
+      specB = runtime.resolve({ program: code, bindings: interactiveBindings(), stateOwner: ownerB, signal: new AbortController().signal });
+      resultB = await runtime.run(specB);
+      return { isError: false, value: resultB };
+    });
+    assert.equal(specB.timeoutMs, 20000, 'a recovery-only dispatch does not raise its budget');
+    assert.deepEqual(resultB, { output: [] });
+    assert.deepEqual(released, [ownerB]);
+    assert.equal(runs, 2);
+    assert.equal(bInstall.takeRecovery(execB), true);
+    assert.equal(aInstall.takeRecovery(execB), false);
+
+    const ownerA = { id: 'a-owner' };
+    const execA = rootExec(ownerA, { arguments: { code } });
+    let specA;
+    await dispatch(a.state, execA, async () => {
+      specA = runtime.resolve({ program: code, bindings: interactiveBindings(), stateOwner: ownerA, signal: new AbortController().signal });
+      return { isError: false };
+    });
+    assert.equal(specA.timeoutMs, 600000, 'the unbounded dispatch keeps its tools after the recover instance joined');
+
+    let secondB;
+    await dispatch(b.state, rootExec(ownerB, { arguments: { code } }), async () => {
+      secondB = runtime.resolve({ program: code, bindings: interactiveBindings(), stateOwner: ownerB });
+      return { isError: false };
+    });
+    assert.equal(secondB.timeoutMs, 20000);
+    await aInstall.dispose();
+    await bInstall.dispose();
+    assert.equal(runtime.resolve, originalResolve);
+    assert.equal(runtime.run, originalRun);
+  });
+
+  it('uses only the tools of the unbounded observers in the current dispatch', async () => {
+    const runtime = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const originalResolve = runtime.resolve;
+    const a = createContext(runtime);
+    const b = createContext(runtime);
+    const aInstall = installRuntime(a.ctx, { unboundedInteractive: true, interactiveTools: ['ask_user_question'] });
+    const bInstall = installRuntime(b.ctx, { unboundedInteractive: true, interactiveTools: ['bash'] });
+    const ask = interactiveRequest('await tools.ask_user_question({ questions: [] })');
+    const bash = interactiveRequest('await tools.bash({ command: "ls" })');
+    assert.equal((await resolveInRoot(a.state, runtime, ask)).timeoutMs, 600000);
+    assert.equal((await resolveInRoot(a.state, runtime, bash)).timeoutMs, 20000);
+    assert.equal((await resolveInRoot(b.state, runtime, bash)).timeoutMs, 600000);
+    assert.equal((await resolveInRoot(b.state, runtime, ask)).timeoutMs, 20000, 'another instance\'s tools are not in this dispatch');
+
+    const combinedAsk = rootExec({}, { arguments: { code: ask.program } });
+    let combined;
+    await dispatchChain([a.state, b.state], combinedAsk, async () => {
+      combined = runtime.resolve({ program: combinedAsk.arguments.code, bindings: interactiveBindings() });
+      return { isError: false };
+    });
+    assert.equal(combined.timeoutMs, 600000, 'both tools are available when both observers join one exec');
+
+    await aInstall.dispose();
+    assert.notEqual(runtime.resolve, originalResolve);
+    assert.equal((await resolveInRoot(b.state, runtime, bash)).timeoutMs, 600000);
+    assert.equal((await resolveInRoot(b.state, runtime, ask)).timeoutMs, 20000);
+    await bInstall.dispose();
+    assert.equal(runtime.resolve, originalResolve);
+  });
+
+  it('does not take budget tools from a recover-only observer in the same dispatch', async () => {
+    const runtime = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const originalResolve = runtime.resolve;
+    const a = createContext(runtime);
+    const b = createContext(runtime);
+    const aInstall = installRuntime(a.ctx, { unboundedInteractive: true, interactiveTools: ['ask_user_question'] });
+    const bInstall = installRuntime(b.ctx, { recoverEnvironment: true, interactiveTools: ['bash'] });
+    const bash = interactiveRequest('await tools.bash({ command: "ls" })');
+    assert.equal((await resolveInRoot(a.state, runtime, bash)).timeoutMs, 20000);
+    assert.equal((await resolveInRoot(b.state, runtime, bash)).timeoutMs, 20000);
+    const exec = rootExec({}, { arguments: { code: bash.program } });
+    let combined;
+    await dispatchChain([a.state, b.state], exec, async () => {
+      combined = runtime.resolve({ program: bash.program, bindings: interactiveBindings() });
+      return { isError: false };
+    });
+    assert.equal(combined.timeoutMs, 20000, 'a recover-only observer cannot add interactive tools to the budget');
+    assert.equal((await resolveInRoot(a.state, runtime, interactiveRequest())).timeoutMs, 600000);
+    await aInstall.dispose();
+    await bInstall.dispose();
+    assert.equal(runtime.resolve, originalResolve);
+  });
+
+  it('does not recover a shared dispatch whose own observers did not enable recovery', async () => {
+    const runtime = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const originalResolve = runtime.resolve;
+    runtime.retainsState = true;
+    const released = [];
+    let runs = 0;
+    runtime.release = async owner => { released.push(owner); };
+    runtime.run = async function run() {
+      runs += 1;
+      if (runs <= 2) throw policyConflict();
+      return { output: [] };
+    };
+    const originalRun = runtime.run;
+    const a = createContext(runtime);
+    const b = createContext(runtime);
+    const aInstall = installRuntime(a.ctx, { unboundedInteractive: true });
+    const bInstall = installRuntime(b.ctx, { recoverEnvironment: true });
+    const ownerA = { id: 'no-recovery-a' };
+    const code = 'await tools.ask_user_question({ questions: [] })';
+    const execA = rootExec(ownerA, { arguments: { code } });
+    await assert.rejects(dispatch(a.state, execA, async () => {
+      const spec = runtime.resolve({ program: code, bindings: interactiveBindings(), stateOwner: ownerA, signal: new AbortController().signal });
+      await runtime.run(spec);
+      return { isError: false };
+    }), /release the retained environment/);
+    assert.equal(runs, 1);
+    assert.deepEqual(released, []);
+    assert.equal(aInstall.takeRecovery(execA), false);
+    assert.equal(bInstall.takeRecovery(execA), false);
+    const ownerB = { id: 'recovery-b' };
+    const execB = rootExec(ownerB, { arguments: { code } });
+    let resultB;
+    await dispatch(b.state, execB, async () => {
+      const spec = runtime.resolve({ program: code, bindings: interactiveBindings(), stateOwner: ownerB, signal: new AbortController().signal });
+      resultB = await runtime.run(spec);
+      return { isError: false, value: resultB };
+    });
+    assert.deepEqual(resultB, { output: [] });
+    assert.equal(runs, 3);
+    assert.deepEqual(released, [ownerB]);
+    assert.equal(bInstall.takeRecovery(execB), true);
+    await aInstall.dispose();
+    await bInstall.dispose();
+    assert.equal(runtime.resolve, originalResolve);
+    assert.equal(runtime.run, originalRun);
+  });
+
+  it('combines observers of one exec for budget and recovery', async () => {
+    const runtime = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const originalResolve = runtime.resolve;
+    runtime.retainsState = true;
+    const released = [];
+    let runs = 0;
+    runtime.release = async owner => { released.push(owner); };
+    runtime.run = async function run() {
+      runs += 1;
+      if (runs === 1) throw policyConflict();
+      return { output: [] };
+    };
+    const originalRun = runtime.run;
+    const owner = { id: 'combined-owner' };
+    const code = 'await tools.ask_user_question({ questions: [] })';
+    const a = createContext(runtime);
+    const b = createContext(runtime);
+    const aInstall = installRuntime(a.ctx, { unboundedInteractive: true, interactiveTools: ['ask_user_question'] });
+    const bInstall = installRuntime(b.ctx, { recoverEnvironment: true });
+    const exec = rootExec(owner, { arguments: { code } });
+    let spec;
+    let result;
+    await dispatchChain([a.state, b.state], exec, async () => {
+      spec = runtime.resolve({ program: code, bindings: interactiveBindings(), stateOwner: owner, signal: new AbortController().signal });
+      result = await runtime.run(spec);
+      return { isError: false, value: result };
+    });
+    assert.equal(spec.timeoutMs, 600000);
+    assert.deepEqual(result, { output: [] });
+    assert.equal(runs, 2);
+    assert.deepEqual(released, [owner]);
+    assert.equal(bInstall.takeRecovery(exec), true);
+    assert.equal(aInstall.takeRecovery(exec), false);
+    await aInstall.dispose();
+    await bInstall.dispose();
+    assert.equal(runtime.resolve, originalResolve);
+    assert.equal(runtime.run, originalRun);
+  });
+
+  it('preserves an explicit timeout across combined shared observers', async () => {
+    const runtime = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const originalResolve = runtime.resolve;
+    runtime.retainsState = true;
+    const released = [];
+    let runs = 0;
+    runtime.release = async owner => { released.push(owner); };
+    runtime.run = async function run() {
+      runs += 1;
+      if (runs === 1) throw policyConflict();
+      return { output: [] };
+    };
+    const originalRun = runtime.run;
+    const owner = { id: 'explicit-owner' };
+    const code = 'await tools.ask_user_question({ questions: [] })';
+    const a = createContext(runtime);
+    const b = createContext(runtime);
+    const aInstall = installRuntime(a.ctx, { unboundedInteractive: true });
+    const bInstall = installRuntime(b.ctx, { recoverEnvironment: true });
+    const exec = rootExec(owner, { arguments: { code, timeoutMs: 5000 } });
+    let spec;
+    let result;
+    await dispatchChain([a.state, b.state], exec, async () => {
+      spec = runtime.resolve({ program: code, bindings: interactiveBindings(), stateOwner: owner, signal: new AbortController().signal });
+      result = await runtime.run(spec);
+      return { isError: false, value: result };
+    });
+    assert.equal(spec.timeoutMs, 20000, 'an explicit run_code timeout blocks the raise even when the resolve request omits it');
+    assert.equal(runs, 2);
+    assert.deepEqual(released, [owner]);
+    assert.equal(bInstall.takeRecovery(exec), true);
+    await aInstall.dispose();
+    await bInstall.dispose();
+    assert.equal(runtime.resolve, originalResolve);
+    assert.equal(runtime.run, originalRun);
+  });
+
+  it('keeps recovery for a recover-only survivor after the unbounded instance leaves', async () => {
+    const runtime = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const originalResolve = runtime.resolve;
+    runtime.retainsState = true;
+    const released = [];
+    let runs = 0;
+    runtime.release = async owner => { released.push(owner); };
+    runtime.run = async function run() {
+      runs += 1;
+      if (runs === 1) throw policyConflict();
+      return { output: [] };
+    };
+    const originalRun = runtime.run;
+    const a = createContext(runtime);
+    const b = createContext(runtime);
+    const aInstall = installRuntime(a.ctx, { unboundedInteractive: true });
+    const bInstall = installRuntime(b.ctx, { recoverEnvironment: true });
+    await aInstall.dispose();
+    assert.notEqual(runtime.resolve, originalResolve, 'the shared resolve wrapper stays to record the root spec for recovery');
+    assert.equal(runtime.resolve?.[BOUNDED_MARK], undefined, 'the budget wrapper is removed with its last unbounded instance');
+    assert.notEqual(runtime.run, originalRun);
+    const owner = { id: 'survivor-owner' };
+    const code = 'await tools.ask_user_question({ questions: [] })';
+    const exec = rootExec(owner, { arguments: { code } });
+    let spec;
+    let result;
+    await dispatch(b.state, exec, async () => {
+      spec = runtime.resolve({ program: code, bindings: interactiveBindings(), stateOwner: owner, signal: new AbortController().signal });
+      result = await runtime.run(spec);
+      return { isError: false, value: result };
+    });
+    assert.equal(spec.timeoutMs, 20000, 'no unbounded observer participates, so the budget is not raised');
+    assert.equal(runs, 2);
+    assert.deepEqual(released, [owner]);
+    assert.equal(bInstall.takeRecovery(exec), true);
+    await bInstall.dispose();
+    assert.equal(runtime.resolve, originalResolve);
+    assert.equal(runtime.run, originalRun);
+  });
+
+  it('removes only the recovery wrapper when the recover instance leaves the unbounded one', async () => {
+    const runtime = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const originalResolve = runtime.resolve;
+    const originalRun = runtime.run;
+    const a = createContext(runtime);
+    const b = createContext(runtime);
+    const aInstall = installRuntime(a.ctx, { unboundedInteractive: true });
+    const bInstall = installRuntime(b.ctx, { recoverEnvironment: true });
+    await bInstall.dispose();
+    assert.equal(runtime.run, originalRun, 'the recovery wrapper is restored when its last reference leaves');
+    assert.notEqual(runtime.resolve, originalResolve, 'the budget wrapper stays for the unbounded instance');
+    assert.equal((await resolveInRoot(a.state, runtime, interactiveRequest())).timeoutMs, 600000);
+    await aInstall.dispose();
+    assert.equal(runtime.resolve, originalResolve);
+    assert.equal(runtime.run, originalRun);
+  });
+
+  it('keeps independent providers isolated', async () => {
+    const runtimeA = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const runtimeB = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const originalA = runtimeA.resolve;
+    const originalB = runtimeB.resolve;
+    const a = createContext(runtimeA);
+    const b = createContext(runtimeB);
+    const aInstall = installRuntime(a.ctx, { unboundedInteractive: true });
+    const bInstall = installRuntime(b.ctx, { unboundedInteractive: true, interactiveTools: ['bash'] });
+    assert.equal((await resolveInRoot(a.state, runtimeA, interactiveRequest())).timeoutMs, 600000);
+    assert.equal((await resolveInRoot(b.state, runtimeB, interactiveRequest())).timeoutMs, 20000);
+    assert.equal((await resolveInRoot(b.state, runtimeB, interactiveRequest('await tools.bash({ command: "ls" })'))).timeoutMs, 600000);
+    let crossProvider;
+    await dispatch(b.state, rootExec({}, { arguments: { code: 'await tools.ask_user_question({ questions: [] })' } }), async () => {
+      crossProvider = runtimeA.resolve({ program: 'await tools.ask_user_question({ questions: [] })', bindings: interactiveBindings() });
+      return { isError: false };
+    });
+    assert.equal(crossProvider.timeoutMs, 20000, 'a wrapper for another provider does not consume this dispatch');
+    await aInstall.dispose();
+    await bInstall.dispose();
+    assert.equal(runtimeA.resolve, originalA);
+    assert.equal(runtimeB.resolve, originalB);
+  });
+
+  it('keeps concurrent shared dispatches isolated by their own participants', async () => {
+    const runtime = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const originalResolve = runtime.resolve;
+    const a = createContext(runtime);
+    const b = createContext(runtime);
+    const aInstall = installRuntime(a.ctx, { unboundedInteractive: true, interactiveTools: ['ask_user_question'] });
+    const bInstall = installRuntime(b.ctx, { unboundedInteractive: true, interactiveTools: ['bash'] });
+    let releaseA;
+    let releaseB;
+    const gateA = new Promise(resolve => { releaseA = resolve; });
+    const gateB = new Promise(resolve => { releaseB = resolve; });
+    const code = 'await tools.ask_user_question({ questions: [] })';
+    let specA;
+    let specB;
+    const aDone = dispatch(a.state, rootExec({}, { arguments: { code } }), async () => {
+      specA = runtime.resolve({ program: code, bindings: interactiveBindings() });
+      await gateA;
+      return { isError: false };
+    });
+    const bDone = dispatch(b.state, rootExec({}, { arguments: { code } }), async () => {
+      specB = runtime.resolve({ program: code, bindings: interactiveBindings() });
+      await gateB;
+      return { isError: false };
+    });
+    assert.equal(specA.timeoutMs, 600000);
+    assert.equal(specB.timeoutMs, 20000, 'the other dispatch tools do not leak into this one');
+    assert.equal(runtime.resolve({ program: code, bindings: interactiveBindings() }).timeoutMs, 20000);
+    releaseA();
+    releaseB();
+    await Promise.all([aDone, bDone]);
+    await aInstall.dispose();
+    await bInstall.dispose();
+    assert.equal(runtime.resolve, originalResolve);
+  });
+
+  it('keeps the wrapper on the old provider for a surviving shared instance', async () => {
+    const runtimeA = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const runtimeB = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const originalA = runtimeA.resolve;
+    const originalB = runtimeB.resolve;
+    const a = createContext(runtimeA);
+    const b = createContext(runtimeA);
+    const first = installRuntime(a.ctx, { unboundedInteractive: true });
+    const second = installRuntime(b.ctx, { unboundedInteractive: true });
+    const oldWrapperA = runtimeA.resolve;
+    a.state.runtime = runtimeB;
+    const code = 'await tools.ask_user_question({ questions: [] })';
+    let specB;
+    await dispatch(a.state, rootExec({}, { arguments: { code } }), async () => {
+      specB = runtimeB.resolve({ program: code, bindings: interactiveBindings() });
+      return { isError: false };
+    });
+    assert.equal(specB.timeoutMs, 600000);
+    assert.equal(runtimeA.resolve, oldWrapperA, 'the old provider wrapper stays for the surviving instance');
+    assert.notEqual(runtimeB.resolve, originalB);
+    assert.equal((await resolveInRoot(b.state, runtimeA, interactiveRequest())).timeoutMs, 600000);
+    await first.dispose();
+    assert.notEqual(runtimeA.resolve, originalA, 'the old provider still has a holder');
+    assert.equal(runtimeB.resolve, originalB);
+    await second.dispose();
+    assert.equal(runtimeA.resolve, originalA);
+  });
+
+  it('does not install the recovery resolve wrapper over a foreign replacement', async () => {
+    const runtime = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const originalResolve = runtime.resolve;
+    const a = createContext(runtime);
+    const b = createContext(runtime);
+    const aInstall = installRuntime(a.ctx, { unboundedInteractive: true });
+    const bInstall = installRuntime(b.ctx, { recoverEnvironment: true });
+    const foreign = request => originalResolve(request);
+    runtime.resolve = foreign;
+    await aInstall.dispose();
+    assert.equal(runtime.resolve, foreign, 'the foreign resolve wrapper is left in place');
+    assert.equal(a.state.warnings.some(warning => warning.includes('replaced by another owner')), true);
+    await bInstall.dispose();
+    assert.equal(runtime.resolve, foreign);
+  });
+
+  it('does not refit an owned budget wrapper over a foreign replacement when the service proxy changes', async () => {
+    const runtime = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const originalResolve = runtime.resolve;
+    const { ctx, state } = createContext(runtime);
+    const installed = installRuntime(ctx, { unboundedInteractive: true });
+    const owned = runtime.resolve;
+    assert.notEqual(owned, originalResolve);
+    const foreign = request => originalResolve(request);
+    runtime.resolve = foreign;
+    state.runtime = { [SERVICE_ORIGINAL]: runtime };
+    await dispatch(state, rootExec(), async () => ({ isError: false }));
+    assert.equal(runtime.resolve, foreign, 'a foreign replacement is not wrapped again');
+    assert.equal(state.warnings.some(warning => warning.includes('replaced by another owner')), true);
+    await installed.dispose();
+    assert.equal(runtime.resolve, foreign, 'disposing must not overwrite the foreign wrapper');
+  });
+
+  it('keeps the budget policy working when another shared instance cannot install recovery', async () => {
+    const runtime = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    const originalResolve = runtime.resolve;
+    Object.defineProperty(runtime, 'run', {
+      configurable: true,
+      get() { throw new Error('run hidden'); },
+    });
+    const a = createContext(runtime);
+    const b = createContext(runtime);
+    const aInstall = installRuntime(a.ctx, { unboundedInteractive: true });
+    const bInstall = installRuntime(b.ctx, { recoverEnvironment: true });
+    assert.equal(b.state.warnings.some(warning => warning.includes('retained-environment recovery')), true);
+    assert.equal((await resolveInRoot(a.state, runtime, interactiveRequest())).timeoutMs, 600000);
+    await aInstall.dispose();
+    await bInstall.dispose();
+    assert.equal(runtime.resolve, originalResolve);
+  });
+
+  it('shares the official initializer and releases it only after the last holder disposes', async () => {
+    const { runtime, control } = initializerRuntime();
+    const x = createContext(runtime);
+    const y = createContext(runtime);
+    const xInstall = installRuntime(x.ctx, { ptcNoArgs: true });
+    const yInstall = installRuntime(y.ctx, { ptcNoArgs: true });
+    const on = control.registrations.length;
+    const off = control.cleanupCalls;
+    assert.equal(control.registrations.length, 1, 'the second instance shares one registration');
+    assert.equal(runtime.hasInitializer, true);
+    await xInstall.dispose();
+    const afterX = control.cleanupCalls;
+    assert.equal(runtime.hasInitializer, true, 'disposing one holder does not release the shared initializer');
+    await yInstall.dispose();
+    const afterY = control.cleanupCalls;
+    await yInstall.dispose();
+    const again = control.cleanupCalls;
+    assert.deepEqual([on, off, afterX, afterY, again], [1, 0, 0, 1, 1]);
+    assert.equal(runtime.hasInitializer, false);
+    await xInstall.dispose();
+    assert.equal(control.cleanupCalls, 1, 'a repeated dispose of an already released holder does nothing');
+  });
+
+  it('retries a failed shared initializer cleanup and registers again for a new lifecycle', async () => {
+    const { runtime, control } = initializerRuntime({ failCleanup: 1 });
+    const x = createContext(runtime);
+    const y = createContext(runtime);
+    const xInstall = installRuntime(x.ctx, { ptcNoArgs: true });
+    const yInstall = installRuntime(y.ctx, { ptcNoArgs: true });
+    await xInstall.dispose();
+    assert.equal(control.cleanupCalls, 0, 'the first holder does not clean the shared initializer');
+    await yInstall.dispose();
+    assert.equal(control.cleanupCalls, 1);
+    assert.equal(runtime.hasInitializer, true, 'a failed cleanup keeps the registration for retry');
+    assert.equal(y.state.warnings.some(warning => warning.includes('could not release the environment initializer')), true);
+    const z = createContext(runtime);
+    const zInstall = installRuntime(z.ctx, { ptcNoArgs: true });
+    await flush();
+    await flush();
+    assert.equal(control.cleanupCalls, 2, 'the new lifecycle retries the failed cleanup');
+    assert.equal(control.registrations.length, 2);
+    assert.equal(runtime.hasInitializer, true);
+    await zInstall.dispose();
+    assert.equal(control.cleanupCalls, 3);
+    assert.equal(runtime.hasInitializer, false);
+  });
+
+  it('retries a failed initializer cleanup on the next unrelated lifecycle touch', async () => {
+    const { runtime, control } = initializerRuntime({ failCleanup: 1 });
+    const originalResolve = runtime.resolve;
+    const a = createContext(runtime);
+    const aInstall = installRuntime(a.ctx, { ptcNoArgs: true });
+    await aInstall.dispose();
+    assert.equal(control.cleanupCalls, 1);
+    assert.equal(runtime.hasInitializer, true);
+    assert.equal(a.state.warnings.some(warning => warning.includes('could not release the environment initializer')), true);
+    const b = createContext(runtime);
+    const bInstall = installRuntime(b.ctx, { unboundedInteractive: true });
+    await flush();
+    await flush();
+    assert.equal(control.cleanupCalls, 2);
+    assert.equal(runtime.hasInitializer, false);
+    await bInstall.dispose();
+    assert.equal(runtime.resolve, originalResolve);
+  });
+
+  it('stops an in-flight shared recovery when the last participating recover instance unloads', async () => {
+    const runtime = budgetRuntime({ maxMs: 900000, defaultMs: 20000 });
+    runtime.retainsState = true;
+    let runs = 0;
+    runtime.run = async function run() {
+      runs += 1;
+      throw policyConflict();
+    };
+    const originalRun = runtime.run;
+    let releaseGate;
+    const gate = new Promise(resolve => { releaseGate = resolve; });
+    let releaseStarted;
+    const started = new Promise(resolve => { releaseStarted = resolve; });
+    const released = [];
+    runtime.release = async owner => {
+      released.push(owner);
+      releaseStarted();
+      await gate;
+    };
+    const owner = { id: 'unloaded-owner' };
+    const code = 'await tools.ask_user_question({ questions: [] })';
+    const a = createContext(runtime);
+    const b = createContext(runtime);
+    const aInstall = installRuntime(a.ctx, { recoverEnvironment: true });
+    const bInstall = installRuntime(b.ctx, { recoverEnvironment: true });
+    const exec = rootExec(owner, { arguments: { code } });
+    const dispatched = dispatch(a.state, exec, async () => {
+      const spec = runtime.resolve({ program: code, bindings: interactiveBindings(), stateOwner: owner, signal: new AbortController().signal });
+      await runtime.run(spec);
+      return { isError: false };
+    });
+    await started;
+    await aInstall.dispose();
+    releaseGate();
+    await assert.rejects(dispatched, /release the retained environment/);
+    assert.equal(runs, 1, 'an unloading recover instance stops the retry even while another recover instance is installed');
+    assert.deepEqual(released, [owner]);
+    assert.equal(aInstall.takeRecovery(exec), false);
+    await bInstall.dispose();
+    assert.equal(runtime.run, originalRun);
   });
 });
 
@@ -1231,5 +1883,738 @@ describe('combined opt-ins', () => {
     assert.equal(control.cleanupCalls, 1);
     assert.equal(runtime.hasInitializer, false);
     assert.equal(state.handlers[0].active, false);
+  });
+});
+
+describe('waitForUser lifecycle', () => {
+  it('stays inert when waitForUser is false and the legacy opt-ins are off', async () => {
+    const runtime = budgetRuntime();
+    const originalResolve = runtime.resolve;
+    const originalRun = runtime.run;
+    const { ctx, state } = createContext(runtime);
+    const installed = installRuntime(ctx, {
+      waitForUser: false, ptcNoArgs: false, unboundedInteractive: false, recoverEnvironment: false,
+    });
+    assert.equal(state.gets.length, 0, 'the runtime must not be read');
+    assert.equal(state.handlers.length, 0, 'no hook may be registered');
+    assert.equal(runtime.resolve, originalResolve);
+    assert.equal(runtime.run, originalRun);
+    await installed.dispose();
+  });
+
+  it('registers its observer without a provider and removes it on dispose', async () => {
+    const { ctx, state } = createContext(undefined);
+    const installed = installRuntime(ctx, { waitForUser: true });
+    assert.equal(state.handlers.filter(handler => handler.event === 'tools/execute' && handler.active).length, 1);
+    let nextCalls = 0;
+    assert.deepEqual(await dispatch(state, rootExec(), async () => { nextCalls += 1; return { isError: false, value: 7 }; }), { isError: false, value: 7 });
+    assert.equal(nextCalls, 1);
+    await installed.dispose();
+    assert.equal(state.handlers.every(handler => handler.active === false), true);
+  });
+
+  it('installs root spec tracking and the run wrapper for waitForUser alone, then restores both', async () => {
+    const runtime = budgetRuntime();
+    const originalResolve = runtime.resolve;
+    const originalRun = runtime.run;
+    const { ctx, state } = createContext(runtime);
+    const installed = installRuntime(ctx, { waitForUser: true });
+    const wrappedResolve = runtime.resolve;
+    const wrappedRun = runtime.run;
+    assert.notEqual(wrappedResolve, originalResolve);
+    assert.equal(wrappedResolve?.[BOUNDED_MARK], undefined, 'waitForUser alone must not install the budget policy');
+    assert.notEqual(wrappedRun, originalRun);
+    const code = 'inspect(42)';
+    const exec = rootExec({}, { arguments: { code } });
+    await dispatch(state, exec, async () => {
+      const spec = runtime.resolve({ program: code, bindings: interactiveBindings(), stateOwner: exec.agent });
+      assert.deepEqual(await runtime.run(spec), { output: [] });
+      return { isError: false };
+    });
+    await installed.dispose();
+    assert.equal(runtime.resolve, originalResolve);
+    assert.equal(runtime.run, originalRun);
+  });
+
+  it('keeps the shared wrappers while another waitForUser instance holds them', async () => {
+    const runtime = budgetRuntime();
+    const originalResolve = runtime.resolve;
+    const originalRun = runtime.run;
+    const a = createContext(runtime);
+    const b = createContext(runtime);
+    const aInstall = installRuntime(a.ctx, { waitForUser: true });
+    const bInstall = installRuntime(b.ctx, { waitForUser: true });
+    const wrappedResolve = runtime.resolve;
+    const wrappedRun = runtime.run;
+    assert.notEqual(wrappedResolve, originalResolve);
+    assert.notEqual(wrappedRun, originalRun);
+    await aInstall.dispose();
+    assert.equal(runtime.resolve, wrappedResolve);
+    assert.equal(runtime.run, wrappedRun);
+    const code = 'inspect(42)';
+    const exec = rootExec({}, { arguments: { code } });
+    await dispatch(b.state, exec, async () => {
+      const spec = runtime.resolve({ program: code, bindings: interactiveBindings(), stateOwner: exec.agent });
+      assert.deepEqual(await runtime.run(spec), { output: [] });
+      return { isError: false };
+    });
+    await bInstall.dispose();
+    assert.equal(runtime.resolve, originalResolve);
+    assert.equal(runtime.run, originalRun);
+  });
+
+  it('does not enable recovery or the budget policy for waitForUser alone', async () => {
+    const runtime = budgetRuntime();
+    runtime.retainsState = true;
+    runtime.released = [];
+    runtime.release = async owner => { runtime.released.push(owner); };
+    let runs = 0;
+    runtime.run = async () => { runs += 1; throw policyConflict(); };
+    const owner = { id: 'wait-only-owner' };
+    const code = 'inspect(42)';
+    const { ctx, state } = createContext(runtime);
+    const installed = installRuntime(ctx, { waitForUser: true });
+    await assert.rejects(dispatch(state, rootExec(owner, { arguments: { code } }), async () => {
+      const spec = runtime.resolve({ program: code, bindings: interactiveBindings(), stateOwner: owner });
+      assert.equal(spec.timeoutMs, 120000, 'the budget stays the host default');
+      await runtime.run(spec);
+      return { isError: false };
+    }), /release the retained environment/);
+    assert.equal(runs, 1);
+    assert.deepEqual(runtime.released, []);
+    await installed.dispose();
+  });
+
+  it('leaves a foreign run wrapper in place when a waitForUser instance disposes', async () => {
+    const runtime = budgetRuntime();
+    const originalResolve = runtime.resolve;
+    const originalRun = runtime.run;
+    const { ctx } = createContext(runtime);
+    const installed = installRuntime(ctx, { waitForUser: true });
+    assert.notEqual(runtime.run, originalRun);
+    const foreign = async () => ({ foreign: true });
+    runtime.run = foreign;
+    await installed.dispose();
+    assert.equal(runtime.run, foreign, 'disposing must not overwrite another plugin\'s run wrapper');
+    assert.equal(runtime.resolve, originalResolve);
+  });
+});
+
+describe('waitForUser root-run integration', () => {
+  const ASK = 'await tools.ask_user_question({ questions: [] })';
+
+  it('guards omitted-owner root specs carrying host run_code markers', async () => {
+    for (const markers of [
+      { errorClass: true, discardCompletion: false },
+      { errorClass: false, discardCompletion: true },
+      { errorClass: true, discardCompletion: true },
+    ]) {
+      const runtime = observedRuntime();
+      const { ctx, state } = createContext(runtime);
+      const installed = installRuntime(ctx, { waitForUser: true });
+      const agent = { id: 'omitted-owner-agent' };
+      const exec = rootExec(agent, { arguments: { code: ASK } });
+      let spec;
+      await dispatch(state, exec, async () => {
+        spec = runtime.resolve(hostRunCodeRequest(ASK, { ...markers, timeoutMs: 300 }));
+        await runtime.run(spec);
+        return { isError: false };
+      });
+      assert.equal(runtime.seen.length, 1);
+      assert.notEqual(runtime.seen[0], spec);
+      assert.equal(runtime.seen[0].timeoutMs, null);
+      assert.equal(runtime.seen[0].stateOwner, undefined);
+      assert.equal(spec.timeoutMs, 300);
+      assert.equal(spec.stateOwner, undefined);
+      await installed.dispose();
+    }
+  });
+
+  it('keeps explicit owner matching separate from the omitted-owner binding check', async () => {
+    const runtime = observedRuntime();
+    const { ctx, state } = createContext(runtime);
+    const installed = installRuntime(ctx, { waitForUser: true });
+    const agent = { id: 'matching-owner-agent' };
+    const exec = rootExec(agent, { arguments: { code: ASK } });
+    let spec;
+    await dispatch(state, exec, async () => {
+      spec = runtime.resolve(hostRunCodeRequest(ASK, {
+        owner: agent, errorClass: false, discardCompletion: false, timeoutMs: 300,
+      }));
+      await runtime.run(spec);
+      return { isError: false };
+    });
+    assert.notEqual(runtime.seen[0], spec, 'a matching explicit owner still qualifies without host markers');
+    assert.equal(runtime.seen[0].timeoutMs, null);
+    assert.equal(runtime.seen[0].stateOwner, agent);
+    await installed.dispose();
+  });
+
+  it('keeps omitted-owner specs without both real binding markers, or with a wrong owner, native', async () => {
+    const cases = [
+      { label: 'no markers', program: ASK, owner: undefined, errorClass: false, discardCompletion: false },
+      { label: 'custom tools global', program: 'await custom_tools.ask_user_question({ questions: [] })', owner: undefined, global: 'custom_tools', errorClass: true, discardCompletion: true },
+      { label: 'wrong explicit owner', program: ASK, owner: { id: 'wrong-owner' }, errorClass: true, discardCompletion: true },
+    ];
+    for (const entry of cases) {
+      const runtime = observedRuntime();
+      const { ctx, state } = createContext(runtime);
+      const installed = installRuntime(ctx, { waitForUser: true });
+      const agent = { id: 'actual-agent' };
+      const exec = rootExec(agent, { arguments: { code: entry.program } });
+      let spec;
+      await dispatch(state, exec, async () => {
+        spec = runtime.resolve(hostRunCodeRequest(entry.program, {
+          owner: entry.owner, global: entry.global, errorClass: entry.errorClass,
+          discardCompletion: entry.discardCompletion, timeoutMs: 300,
+        }));
+        await runtime.run(spec);
+        return { isError: false };
+      });
+      assert.equal(runtime.seen.length, 1, entry.label);
+      assert.equal(runtime.seen[0], spec, entry.label + ': the native spec is untouched');
+      assert.equal(spec.timeoutMs, 300, entry.label);
+      await installed.dispose();
+    }
+  });
+
+  it('only delegates the exact resolved root spec while its dispatch is active', async () => {
+    const runtime = observedRuntime();
+    const { ctx, state } = createContext(runtime);
+    const installed = installRuntime(ctx, { waitForUser: true });
+    const agent = { id: 'exact-spec-agent' };
+    const exec = rootExec(agent, { arguments: { code: ASK } });
+    let spec;
+    let equivalent;
+    await dispatch(state, exec, async () => {
+      spec = runtime.resolve(hostRunCodeRequest(ASK, { owner: agent, timeoutMs: 300 }));
+      equivalent = { ...spec };
+      await runtime.run(equivalent);
+      return { isError: false };
+    });
+    assert.equal(runtime.seen[0], equivalent, 'an equivalent spec is not the root spec');
+    assert.equal(equivalent.timeoutMs, 300);
+    await runtime.run(spec);
+    assert.equal(runtime.seen[1], spec, 'a run after the dispatch settled keeps its native spec');
+    assert.equal(spec.timeoutMs, 300);
+    await installed.dispose();
+  });
+
+  it('keeps the original finite budget for ordinary, comment, string and locally shadowed programs', async () => {
+    const runtime = budgetProbeRuntime();
+    const { ctx, state } = createContext(runtime);
+    const installed = installRuntime(ctx, { waitForUser: true });
+    const agent = { id: 'ordinary-agent' };
+    const programs = [
+      'inspect(42)',
+      '// await tools.ask_user_question({ questions: [] })\ninspect(42)',
+      'const label = "tools.ask_user_question";\ninspect(label)',
+      'const ask_user_question = async () => ({ answers: [] });\nawait ask_user_question();',
+    ];
+    for (const program of programs) {
+      const exec = rootExec(agent, { arguments: { code: program } });
+      let spec;
+      let result;
+      await dispatch(state, exec, async () => {
+        spec = runtime.resolve(hostRunCodeRequest(program, { owner: agent, timeoutMs: 100 }));
+        result = await runtime.run(spec);
+        return { isError: false };
+      });
+      const seen = runtime.seen.at(-1);
+      assert.equal(spec.timeoutMs, 100, program + ': the resolved spec keeps its finite budget');
+      assert.notEqual(result.budget, 'safety', program + ': work must not be paused without an ask call');
+      assert.ok(result.elapsed >= 40, program + ': the budget must last for the original deadline');
+      assert.ok(result.elapsed < 1000, program + ': the budget must not be relaxed');
+      if (seen.timeoutMs === null) {
+        assert.equal(result.budget, 'signal', program + ': the qualified copy uses its local timer');
+      } else {
+        assert.equal(result.budget, 'native', program + ': native host budgets remain enforceable');
+      }
+    }
+    await installed.dispose();
+  });
+
+  it('keeps specs without a usable ask binding or finite deadline native', async () => {
+    const cases = [
+      {
+        label: 'no ask binding',
+        bindings: [{
+          global: 'tools',
+          functions: { bash: async () => ({}) },
+          errorClass: { name: 'ToolCallError', memberNameProperty: 'toolName' },
+        }],
+        timeoutMs: 300,
+      },
+      {
+        label: 'no finite deadline',
+        bindings: hostRunCodeRequest(ASK).bindings,
+        timeoutMs: null,
+      },
+    ];
+    for (const entry of cases) {
+      const runtime = observedRuntime();
+      const { ctx, state } = createContext(runtime);
+      const installed = installRuntime(ctx, { waitForUser: true });
+      const agent = { id: 'native-qualification-agent' };
+      const exec = rootExec(agent, { arguments: { code: ASK } });
+      let spec;
+      await dispatch(state, exec, async () => {
+        spec = runtime.resolve({
+          program: ASK, bindings: entry.bindings, timeoutMs: entry.timeoutMs,
+          stateOwner: agent, discardCompletion: true,
+        });
+        await runtime.run(spec);
+        return { isError: false };
+      });
+      assert.equal(runtime.seen.length, 1, entry.label);
+      assert.equal(runtime.seen[0], spec, entry.label + ': the native spec is untouched');
+      assert.equal(spec.timeoutMs, entry.timeoutMs, entry.label);
+      await installed.dispose();
+    }
+  });
+
+  it('keeps a non-root workflow-shaped run native inside an active root dispatch', async () => {
+    const runtime = observedRuntime();
+    const { ctx, state } = createContext(runtime);
+    const installed = installRuntime(ctx, { waitForUser: true });
+    const agent = { id: 'non-root-agent' };
+    let spec;
+    await dispatch(state, rootExec(agent, { arguments: { code: 'inspect(outer)' } }), async () => {
+      await dispatch(state, rootExec(agent, {
+        arguments: { code: ASK }, parent: { name: 'workflow' },
+      }), async () => {
+        spec = runtime.resolve(hostRunCodeRequest(ASK, { owner: agent, timeoutMs: 300 }));
+        await runtime.run(spec);
+        return { isError: false };
+      });
+      return { isError: false };
+    });
+    assert.equal(runtime.seen.length, 1);
+    assert.equal(runtime.seen[0], spec, 'a non-root run keeps its native spec');
+    assert.equal(spec.timeoutMs, 300);
+    await installed.dispose();
+  });
+
+  it('pauses for a retained ask alias resolved to the current run binding', async () => {
+    const runtime = budgetRuntime();
+    runtime.seen = [];
+    let calls = 0;
+    runtime.run = async function (spec) {
+      runtime.seen.push(spec);
+      calls += 1;
+      if (calls === 1) return { output: [] };
+      // The worker resolves a saved binding by name against the current evaluation,
+      // so the next run reaches this copy's wrapper rather than the first closure.
+      const current = spec.bindings[0].functions.ask_user_question;
+      await current({ questions: [] });
+      return { output: [], aborted: spec.signal?.aborted === true };
+    };
+    const { ctx, state } = createContext(runtime);
+    const installed = installRuntime(ctx, { waitForUser: true });
+    const agent = { id: 'retained-alias-agent' };
+    const timeoutMs = 100;
+    const saveProgram = 'const savedAsk = tools.ask_user_question;';
+    const callProgram = 'await savedAsk({ questions: [] });';
+    const delayMs = 250;
+    function delayedRequest(program) {
+      const request = hostRunCodeRequest(program, { owner: agent, timeoutMs });
+      request.bindings[0].functions.ask_user_question = async () => {
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+        return { answers: [] };
+      };
+      request.signal = new AbortController().signal;
+      return request;
+    }
+    let callSpec;
+    await dispatch(state, rootExec(agent, { arguments: { code: saveProgram } }), async () => {
+      await runtime.run(runtime.resolve(delayedRequest(saveProgram)));
+      return { isError: false };
+    });
+    let result;
+    await dispatch(state, rootExec(agent, { arguments: { code: callProgram } }), async () => {
+      callSpec = runtime.resolve(delayedRequest(callProgram));
+      result = await runtime.run(callSpec);
+      return { isError: false };
+    });
+    assert.equal(runtime.seen.length, 2);
+    assert.equal(runtime.seen[1].timeoutMs, null, 'a retained alias run receives the local-timer copy');
+    assert.equal(callSpec.timeoutMs, timeoutMs, 'the resolved spec keeps its finite budget');
+    assert.equal(result.aborted, false, 'the ask alias pauses the timer for longer than the budget');
+    await installed.dispose();
+  });
+
+  it('pauses dynamic property access when it reaches the current ask binding', async () => {
+    const runtime = budgetRuntime();
+    runtime.seen = [];
+    runtime.run = async function (spec) {
+      runtime.seen.push(spec);
+      const parts = ['ask', 'user', 'question'];
+      const binding = spec.bindings[0].functions[parts.join('_')];
+      await binding({ questions: [] });
+      return { output: [], aborted: spec.signal?.aborted === true };
+    };
+    const { ctx, state } = createContext(runtime);
+    const installed = installRuntime(ctx, { waitForUser: true });
+    const agent = { id: 'dynamic-access-agent' };
+    const timeoutMs = 100;
+    const delayMs = 250;
+    const program = "const parts = ['ask', 'user', 'question'];\nawait tools[parts.join('_')]({ questions: [] });";
+    const request = hostRunCodeRequest(program, { owner: agent, timeoutMs });
+    request.bindings[0].functions.ask_user_question = async () => {
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+      return { answers: [] };
+    };
+    request.signal = new AbortController().signal;
+    let spec;
+    let result;
+    await dispatch(state, rootExec(agent, { arguments: { code: program } }), async () => {
+      spec = runtime.resolve(request);
+      result = await runtime.run(spec);
+      return { isError: false };
+    });
+    assert.equal(runtime.seen.length, 1);
+    assert.equal(runtime.seen[0].timeoutMs, null, 'dynamic access receives the local-timer copy');
+    assert.equal(spec.timeoutMs, timeoutMs, 'the resolved spec keeps its finite budget');
+    assert.equal(result.aborted, false, 'dynamic access to the real binding pauses the timer');
+    await installed.dispose();
+  });
+
+  it('does not pause a host-token run while its ask binding is queued', async () => {
+    const runtime = budgetRuntime();
+    runtime.seen = [];
+    const { ctx, state } = createContext(runtime);
+    const agent = { id: 'token-queued-agent' };
+    const rootToken = Symbol('queued-root');
+    const timeoutMs = 60;
+    let releaseAsk;
+    runtime.run = async function (spec) {
+      runtime.seen.push(spec);
+      const started = Date.now();
+      const pending = spec.bindings[0].functions.ask_user_question({ questions: [] });
+      const outcome = await Promise.race([
+        waitForAbort(spec.signal).then(() => 'abort'),
+        pending.then(() => 'ask'),
+        delay(500).then(() => 'safety'),
+      ]);
+      return {
+        output: [], outcome, aborted: spec.signal.aborted === true, elapsed: Date.now() - started,
+      };
+    };
+    const installed = installRuntime(ctx, { waitForUser: true });
+    let spec;
+    let result;
+    await dispatch(state, rootExec(agent, { token: rootToken, arguments: { code: ASK } }), async () => {
+      spec = runtime.resolve(hostRunCodeRequest(ASK, { owner: agent, timeoutMs }));
+      spec.bindings[0].functions.ask_user_question = () => new Promise((resolve) => { releaseAsk = resolve; });
+      result = await runtime.run(spec);
+      return { isError: false };
+    });
+    releaseAsk?.({ answers: [] });
+    assert.equal(runtime.seen.length, 1);
+    assert.equal(runtime.seen[0].timeoutMs, null, 'a token-qualified root receives the local-timer copy');
+    assert.equal(spec.timeoutMs, timeoutMs);
+    assert.equal(result.outcome, 'abort', 'the queued binding must not pause the local timer');
+    assert.equal(result.aborted, true);
+    assert.ok(result.elapsed < 500);
+    await installed.dispose();
+  });
+
+  it('pauses at the token-matched ask subcall and resumes after it', async () => {
+    const runtime = budgetRuntime();
+    runtime.seen = [];
+    const { ctx, state } = createContext(runtime);
+    const agent = { id: 'token-child-agent' };
+    const rootToken = Symbol('child-root');
+    const timeoutMs = 60;
+    const childMs = 140;
+    const childExec = {
+      name: 'ask_user_question', token: Symbol('ask-child'), parent: { token: rootToken },
+    };
+    runtime.run = async function (spec) {
+      runtime.seen.push(spec);
+      const started = Date.now();
+      await spec.bindings[0].functions.ask_user_question({ questions: [] });
+      const abortedDuringAsk = spec.signal.aborted === true;
+      const resumed = await Promise.race([
+        waitForAbort(spec.signal).then(() => 'abort'),
+        delay(500).then(() => 'safety'),
+      ]);
+      return {
+        output: [], abortedDuringAsk, abortedAfter: spec.signal.aborted === true,
+        resumed, elapsed: Date.now() - started,
+      };
+    };
+    const installed = installRuntime(ctx, { waitForUser: true });
+    let result;
+    await dispatch(state, rootExec(agent, { token: rootToken, arguments: { code: ASK } }), async () => {
+      const spec = runtime.resolve(hostRunCodeRequest(ASK, { owner: agent, timeoutMs }));
+      spec.bindings[0].functions.ask_user_question = async () => {
+        await dispatch(state, childExec, async () => {
+          await delay(childMs);
+          return { output: [] };
+        });
+        return { answers: [] };
+      };
+      result = await runtime.run(spec);
+      return { isError: false };
+    });
+    assert.equal(runtime.seen.length, 1);
+    assert.equal(runtime.seen[0].timeoutMs, null);
+    assert.equal(result.abortedDuringAsk, false, 'the matching ask subcall must pause the timer');
+    assert.equal(result.resumed, 'abort', 'the timer must resume after the ask subcall');
+    assert.equal(result.abortedAfter, true);
+    assert.ok(result.elapsed >= childMs);
+    await installed.dispose();
+  });
+
+  it('marks a matching non-ask child dispatch as execution evidence for timeout wording', async () => {
+    const runtime = budgetRuntime();
+    runtime.seen = [];
+    const { ctx, state } = createContext(runtime);
+    const agent = { id: 'token-evidence-agent' };
+    const rootToken = Symbol('evidence-root');
+    const timeoutMs = 60;
+    runtime.run = async function (spec) {
+      runtime.seen.push(spec);
+      await dispatch(state, {
+        name: 'probe', token: Symbol('probe-child'), parent: { token: rootToken },
+      }, async () => ({ output: [] }));
+      await waitForAbort(spec.signal);
+      return {
+        output: [], error: { kind: 'abort', message: 'execution canceled; retained variables were cleared' },
+      };
+    };
+    const installed = installRuntime(ctx, { waitForUser: true });
+    let result;
+    await dispatch(state, rootExec(agent, { token: rootToken, arguments: { code: ASK } }), async () => {
+      const spec = runtime.resolve(hostRunCodeRequest(ASK, { owner: agent, timeoutMs }));
+      result = await runtime.run(spec);
+      return { isError: false };
+    });
+    assert.equal(result.error.kind, 'timeout');
+    assert.equal(
+      result.error.message,
+      'execution timed out during execution (60ms); retained variables were cleared',
+      'entering a real subcall proves the program executed',
+    );
+    await installed.dispose();
+  });
+
+  it('ignores ask subcalls whose parent token is not this root', async () => {
+    const runtime = budgetRuntime();
+    runtime.seen = [];
+    const { ctx, state } = createContext(runtime);
+    const agent = { id: 'token-mismatch-agent' };
+    const rootToken = Symbol('mismatch-root');
+    const timeoutMs = 60;
+    runtime.run = async function (spec) {
+      runtime.seen.push(spec);
+      await dispatch(state, {
+        name: 'ask_user_question', token: Symbol('other-child'), parent: { token: Symbol('other-root') },
+      }, async () => {
+        await delay(120);
+        return { output: [] };
+      });
+      return { output: [], abortedDuringChild: spec.signal.aborted === true };
+    };
+    const installed = installRuntime(ctx, { waitForUser: true });
+    let result;
+    await dispatch(state, rootExec(agent, { token: rootToken, arguments: { code: ASK } }), async () => {
+      const spec = runtime.resolve(hostRunCodeRequest(ASK, { owner: agent, timeoutMs }));
+      result = await runtime.run(spec);
+      return { isError: false };
+    });
+    assert.equal(result.abortedDuringChild, true, 'only the same root token may pause this run');
+    await installed.dispose();
+  });
+
+  it('pauses once when several observers see the same ask subcall', async () => {
+    const runtime = budgetRuntime();
+    runtime.seen = [];
+    const a = createContext(runtime);
+    const b = createContext(runtime);
+    const agent = { id: 'shared-ask-agent' };
+    const rootToken = Symbol('shared-ask-root');
+    const timeoutMs = 60;
+    const childMs = 140;
+    runtime.run = async function (spec) {
+      runtime.seen.push(spec);
+      await spec.bindings[0].functions.ask_user_question({ questions: [] });
+      const abortedDuringAsk = spec.signal.aborted === true;
+      const resumed = await Promise.race([
+        waitForAbort(spec.signal).then(() => 'abort'),
+        delay(500).then(() => 'safety'),
+      ]);
+      return { output: [], abortedDuringAsk, resumed };
+    };
+    const aInstall = installRuntime(a.ctx, { waitForUser: true });
+    const bInstall = installRuntime(b.ctx, { waitForUser: true });
+    let result;
+    await dispatchChain([a.state, b.state], rootExec(agent, { token: rootToken, arguments: { code: ASK } }), async () => {
+      const spec = runtime.resolve(hostRunCodeRequest(ASK, { owner: agent, timeoutMs }));
+      spec.bindings[0].functions.ask_user_question = async () => {
+        await dispatchChain([a.state, b.state], {
+          name: 'ask_user_question', token: Symbol('shared-child'), parent: { token: rootToken },
+        }, async () => {
+          await delay(childMs);
+          return { output: [] };
+        });
+        return { answers: [] };
+      };
+      result = await runtime.run(spec);
+      return { isError: false };
+    });
+    assert.equal(result.abortedDuringAsk, false, 'the ask subcall must be paused despite two observers');
+    assert.equal(result.resumed, 'abort', 'the timer must resume after the shared ask subcall');
+    await aInstall.dispose();
+    await bInstall.dispose();
+  });
+
+  it('keeps ask programs native when waitForUser is false', async () => {
+    const runtime = observedRuntime();
+    const { ctx, state } = createContext(runtime);
+    const installed = installRuntime(ctx, { waitForUser: false, recoverEnvironment: true });
+    const agent = { id: 'disabled-wait-agent' };
+    const exec = rootExec(agent, { arguments: { code: ASK } });
+    let spec;
+    await dispatch(state, exec, async () => {
+      spec = runtime.resolve(hostRunCodeRequest(ASK, { owner: agent, timeoutMs: 300 }));
+      await runtime.run(spec);
+      return { isError: false };
+    });
+    assert.equal(runtime.seen[0], spec);
+    assert.equal(spec.timeoutMs, 300);
+    await installed.dispose();
+  });
+
+  it('reuses one pausable runtime copy across a recovery retry', async () => {
+    const runtime = budgetRuntime();
+    runtime.retainsState = true;
+    runtime.released = [];
+    runtime.seen = [];
+    let runs = 0;
+    runtime.release = async owner => { runtime.released.push(owner); };
+    runtime.run = async function (spec) {
+      runs += 1;
+      runtime.seen.push(spec);
+      if (runs === 1) throw policyConflict();
+      return { output: [] };
+    };
+    const { ctx, state } = createContext(runtime);
+    const installed = installRuntime(ctx, { waitForUser: true, recoverEnvironment: true });
+    const agent = { id: 'recovery-wait-agent' };
+    const exec = rootExec(agent, { arguments: { code: ASK } });
+    let spec;
+    await dispatch(state, exec, async () => {
+      spec = runtime.resolve(hostRunCodeRequest(ASK, { owner: agent, timeoutMs: 300 }));
+      assert.deepEqual(await runtime.run(spec), { output: [] });
+      return { isError: false };
+    });
+    assert.equal(runs, 2);
+    assert.equal(runtime.seen.length, 2);
+    assert.equal(runtime.seen[0], runtime.seen[1], 'the retry reuses the same runtime copy and clock');
+    assert.notEqual(runtime.seen[0], spec);
+    assert.equal(runtime.seen[0].timeoutMs, null);
+    assert.equal(spec.timeoutMs, 300);
+    assert.deepEqual(runtime.released, [agent]);
+    assert.equal(installed.takeRecovery(exec), true);
+    await installed.dispose();
+  });
+
+  it('never recovers an omitted-owner run even with host binding markers', async () => {
+    const runtime = budgetRuntime();
+    runtime.retainsState = true;
+    runtime.released = [];
+    runtime.seen = [];
+    let runs = 0;
+    runtime.release = async owner => { runtime.released.push(owner); };
+    runtime.run = async function (spec) {
+      runs += 1;
+      runtime.seen.push(spec);
+      throw policyConflict();
+    };
+    const { ctx, state } = createContext(runtime);
+    const installed = installRuntime(ctx, { waitForUser: true, recoverEnvironment: true });
+    const agent = { id: 'omitted-owner-recovery-agent' };
+    const exec = rootExec(agent, { arguments: { code: ASK } });
+    await assert.rejects(dispatch(state, exec, async () => {
+      const spec = runtime.resolve(hostRunCodeRequest(ASK, { timeoutMs: 300 }));
+      await runtime.run(spec);
+      return { isError: false };
+    }), /release the retained environment/);
+    assert.equal(runs, 1);
+    assert.deepEqual(runtime.released, []);
+    assert.equal(runtime.seen[0].timeoutMs, null, 'the question wait still applies to the omitted-owner root');
+    assert.equal(installed.takeRecovery(exec), false);
+    await installed.dispose();
+  });
+
+  it('keeps concurrent wait and non-wait shared dispatches isolated', async () => {
+    const runtime = observedRuntime();
+    const a = createContext(runtime);
+    const b = createContext(runtime);
+    const aInstall = installRuntime(a.ctx, { waitForUser: true });
+    const bInstall = installRuntime(b.ctx, { waitForUser: false, recoverEnvironment: true });
+    const ownerA = { id: 'concurrent-wait' };
+    const ownerB = { id: 'concurrent-native' };
+    let releaseA;
+    let releaseB;
+    const gateA = new Promise(resolve => { releaseA = resolve; });
+    const gateB = new Promise(resolve => { releaseB = resolve; });
+    let specA;
+    let specB;
+    const aDone = dispatch(a.state, rootExec(ownerA, { arguments: { code: ASK } }), async () => {
+      specA = runtime.resolve(hostRunCodeRequest(ASK, { owner: ownerA, timeoutMs: 300 }));
+      await gateA;
+      await runtime.run(specA);
+      return { isError: false };
+    });
+    const bDone = dispatch(b.state, rootExec(ownerB, { arguments: { code: ASK } }), async () => {
+      specB = runtime.resolve(hostRunCodeRequest(ASK, { owner: ownerB, timeoutMs: 300 }));
+      await gateB;
+      await runtime.run(specB);
+      return { isError: false };
+    });
+    releaseA();
+    releaseB();
+    await Promise.all([aDone, bDone]);
+    assert.equal(runtime.seen.includes(specB), true, 'the non-wait dispatch keeps its own native spec');
+    const waited = runtime.seen.filter(spec => spec.timeoutMs === null);
+    assert.equal(waited.length, 1);
+    assert.equal(waited[0].stateOwner, ownerA);
+    assert.notEqual(waited[0], specA);
+    assert.equal(specA.timeoutMs, 300);
+    assert.equal(specB.timeoutMs, 300);
+    await aInstall.dispose();
+    await bInstall.dispose();
+  });
+
+  it('activates waitForUser when it joins a provider whose run wrapper already exists', async () => {
+    const runtime = observedRuntime();
+    const a = createContext(runtime);
+    const b = createContext(runtime);
+    const aInstall = installRuntime(a.ctx, { recoverEnvironment: true });
+    const bInstall = installRuntime(b.ctx, { waitForUser: true });
+    const ownerA = { id: 'late-recover-owner' };
+    const ownerB = { id: 'late-wait-owner' };
+    let specA;
+    let specB;
+    await dispatch(a.state, rootExec(ownerA, { arguments: { code: ASK } }), async () => {
+      specA = runtime.resolve(hostRunCodeRequest(ASK, { owner: ownerA, timeoutMs: 300 }));
+      await runtime.run(specA);
+      return { isError: false };
+    });
+    await dispatch(b.state, rootExec(ownerB, { arguments: { code: ASK } }), async () => {
+      specB = runtime.resolve(hostRunCodeRequest(ASK, { owner: ownerB, timeoutMs: 300 }));
+      await runtime.run(specB);
+      return { isError: false };
+    });
+    assert.equal(runtime.seen[0], specA, 'the recover-only dispatch keeps its own native spec');
+    assert.notEqual(runtime.seen[1], specB, 'the later waitForUser participant activates the existing wrapper');
+    assert.equal(runtime.seen[1].timeoutMs, null);
+    assert.equal(specA.timeoutMs, 300);
+    assert.equal(specB.timeoutMs, 300);
+    await aInstall.dispose();
+    await bInstall.dispose();
   });
 });

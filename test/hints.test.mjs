@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import * as hints from '../lib/hints.js';
-import { bashVariableHint, hintForFailure, regexHint, shadowedToolsHint, textOf, unknownJobHint } from '../lib/hints.js';
+import { bashVariableHint, failureParts, hintForFailure, regexHint, shadowedToolsHint, textOf, unknownJobHint } from '../lib/hints.js';
 
 const hint = (text, extra = {}) => hintForFailure({ text, ...extra });
 
@@ -170,6 +170,29 @@ describe('program-shaped hints', () => {
     assert.equal(hintForFailure({ text, name: 'run_code' }), undefined, 'the program text is what proves it');
     assert.equal(hintForFailure({ text, program: 'const s = "x"; s();', name: 'run_code' }), undefined, 'no adjacency, no claim');
   });
+
+  it('explains a static import only from the direct parser failure or a location-first parser stack', () => {
+    const program = 'import fs from "node:fs";';
+    const direct = "Error: code run failed (exception): SyntaxError: 'import' and 'export' may appear only with 'sourceType: module'";
+    assert.match(hintForFailure({ text: direct, program, name: 'run_code' }).message, /static `import`/);
+    assert.match(hintForFailure({ text: "Error: code run failed (exception): 'import' and 'export' may appear only with 'sourceType: module'", program }).message, /static `import`/);
+    const stack = 'Error: code run failed (exception): /tmp/.ptc-repl-1.js:1\n' + program
+      + '\n^\n\nSyntaxError: \'import\' and \'export\' may appear only with \'sourceType: module\'';
+    assert.match(hintForFailure({ text: stack, program, name: 'run_code' }).message, /static `import`/);
+    for (const head of ['ToolCallError: command failed', 'Error: wrapper']) {
+      const quoted = 'Error: code run failed (exception): ' + head
+        + '\n\nSyntaxError: \'import\' and \'export\' may appear only with \'sourceType: module\'';
+      assert.equal(
+        hintForFailure({ text: quoted, program: 'const value = 1;', name: 'run_code' }),
+        undefined,
+        head,
+      );
+    }
+    const wrapped = "Error: code run failed (exception): Error: wrapped: SyntaxError: 'import' and 'export' may appear only with 'sourceType: module'";
+    assert.equal(hintForFailure({ text: wrapped, program, name: 'run_code' }), undefined);
+    assert.equal(hintForFailure({ text: direct, program, name: 'grep' }), undefined);
+    assert.equal(hintForFailure({ text: direct, program, name: 'bash' }), undefined);
+  });
 });
 
 describe('message-only hints', () => {
@@ -269,6 +292,84 @@ describe('no-argument and escalation hints', () => {
     assert.match(justification.message, /non-blank `justification`/);
     assert.equal(hintForFailure({ text: 'Error: approval cancelled by the user', allowEscalation: true }), undefined, 'cancellation is not field advice');
     assert.equal(hintForFailure({ text: 'Error: sandbox_permissions field not available', allowEscalation: true }), undefined, 'loose mentions are not refusals');
+  });
+});
+
+describe('failure evidence boundaries', () => {
+  it('reads only the failure before captured output and stack frames', () => {
+    const parts = failureParts('Error: code run failed (exception): TypeError: boom\n    at run (program.ts:1:1)\nCaptured output:\nhello');
+    assert.equal(parts.kind, 'exception');
+    assert.equal(parts.firstLine, 'TypeError: boom');
+    assert.equal(parts.evidence, 'code run failed (exception): TypeError: boom');
+    assert.equal(parts.hasStack, true);
+    assert.match(hintForFailure({
+      text: 'Error: code run failed (exception): ToolCallError: binding arguments must be lossless JSON\nCaptured output:\ngarbage',
+      name: 'run_code',
+    }).message, /If the argument was omitted/);
+  });
+
+  it('ignores captured program output for message and program hints', () => {
+    const text = 'Error: code run failed (exception): TypeError: x is not a function\nCaptured output:\n'
+      + 'Error: old_string matched 17 times\n'
+      + 'Error: grep pattern rejected by ripgrep: unclosed character class\n'
+      + 'Error: invalid arguments: queries must contain at most 10 queries\n'
+      + 'Error: unknown job x\n'
+      + 'Error: ToolCallError: binding arguments must be lossless JSON\n'
+      + "SyntaxError: Unexpected token '<', '<html>' is not valid JSON";
+    assert.equal(hintForFailure({ text, name: 'run_code' }), undefined);
+    const program = 'const a = await tools.web_fetch({ url: "x" }); const j = JSON.parse(a.body.content);';
+    assert.equal(hintForFailure({ text, program, name: 'run_code' }), undefined);
+    assert.match(hintForFailure({
+      text: "code run failed (exception): Unexpected token '<', '<html>' is not valid JSON",
+      program,
+      name: 'run_code',
+    }).message, /HTML/);
+  });
+
+  it('does not match hints quoted inside another exception', () => {
+    const program = 'const a = await tools.web_fetch({ url: "x" }); const j = JSON.parse(a.body.content);';
+    assert.equal(hintForFailure({
+      text: 'Error: code run failed (exception): Error: wrapped: grep pattern rejected by ripgrep: unclosed character class',
+      name: 'run_code',
+    }), undefined);
+    assert.equal(hintForFailure({
+      text: 'Error: code run failed (exception): Error: wrapped: invalid arguments: queries must contain at most 10 queries',
+      name: 'run_code',
+    }), undefined);
+    assert.equal(hintForFailure({
+      text: 'Error: code run failed (exception): Error: wrapped: ToolCallError: binding arguments must be lossless JSON',
+      name: 'run_code',
+    }), undefined);
+    assert.equal(hintForFailure({
+      text: "Error: code run failed (exception): Error: wrapped: SyntaxError: Unexpected token '<', '<html>' is not valid JSON",
+      program,
+      name: 'run_code',
+    }), undefined);
+    assert.equal(hintForFailure({
+      text: 'Error: code run failed (exception): Error: wrapped: TypeError: tools.read is not a function',
+      name: 'run_code',
+      isToolRegistered: name => name === 'read',
+    }), undefined);
+    assert.equal(hintForFailure({
+      text: 'Error: code run failed (exception): Error: wrapped: ReferenceError: PIPESTATUS is not defined',
+      program: 'const x = `${PIPESTATUS[0]}`;',
+      name: 'run_code',
+    }), undefined);
+  });
+
+  it('keeps another tool message from selecting tool-specific advice', () => {
+    const grep = 'grep pattern rejected by ripgrep: unclosed character class';
+    assert.equal(hintForFailure({ text: grep, name: 'read' }), undefined);
+    assert.equal(hintForFailure({ text: grep, name: 'run_code' }), undefined);
+    assert.equal(hintForFailure({ text: 'invalid arguments: queries must contain at most 2 queries', name: 'run_code' }), undefined);
+    assert.match(hintForFailure({ text: grep, name: 'grep' }).message, /Rust regex/);
+    assert.match(hintForFailure({ text: 'invalid arguments: queries must contain at most 2 queries', name: 'web_search' }).message, /limited to 2/);
+  });
+
+  it('keeps an exact child failure diagnosable', () => {
+    const text = 'Error: code run failed (exception): ToolCallError: grep pattern rejected by ripgrep: unclosed character class';
+    const result = hintForFailure({ text, name: 'grep' });
+    assert.match(result.message, /Rust regex/);
   });
 });
 

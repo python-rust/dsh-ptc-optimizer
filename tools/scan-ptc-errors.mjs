@@ -11,12 +11,18 @@
  * marker-looking text inside raw tool output or a nested forwarded error is ignored.
  * Historical v3 wrapped tool results are read alongside v4 first-class messages, and
  * malformed or unknown result rows are skipped rather than guessed as successes.
+ * Root `tool/result` rows are the model-facing feedback channel; PTC subcall rows
+ * (`tool/ptc-dispatch`) are log-only observations. Marker counts are reported per
+ * source and never combined into one help or benefit rate. A later same-tool completion
+ * is only a time-adjacent observation; `run_code` is excluded because a later successful
+ * call may run an unrelated program. Same-protocol historical root markers remain
+ * readable from the final standalone block without inferring a plugin version.
  *
  * Usage:
  *   node tools/scan-ptc-errors.mjs             # all recorded events
  *   node tools/scan-ptc-errors.mjs --since 7   # events within the last 7 days
- *   node tools/scan-ptc-errors.mjs --assist 24 # marker coverage over the last 24 hours
- *   node tools/scan-ptc-errors.mjs --verbose   # tool-level detail and skipped counters
+ *   node tools/scan-ptc-errors.mjs --assist 24 # per-source marker counts over 24 hours
+ *   node tools/scan-ptc-errors.mjs --verbose   # tool-level adjacency detail and skipped counters
  *   node tools/scan-ptc-errors.mjs --init      # print migration guidance only; never writes
  */
 
@@ -31,7 +37,7 @@ const HOUR_MS = 60 * 60 * 1000;
 
 /** Bound on distinct aggregate groups per source, so arbitrary host codes cannot grow memory. */
 const MAX_GROUPS = 48;
-/** Bound on tracked tool names per source for the next-call proxy. */
+/** Bound on tracked tool names per source for time-adjacent completion observations. */
 const MAX_TOOLS = 64;
 /** Bound on in-flight callId to tool mappings kept while streaming one log. */
 const MAX_CALLS = 1024;
@@ -44,19 +50,25 @@ const SAFE_CODE = /^[A-Z][A-Z0-9_]{0,47}$/;
 /** Canonical generation log names used by DSH: session.jsonl or session.vN.jsonl, optionally .zstd. */
 const CANONICAL_LOG = /^session(?:\.v([1-9]\d*))?\.jsonl(\.zstd)?$/;
 const TOOL_TYPE = /"type":\s*"tool\//;
+/** A later run_code invocation is a new program, not an observation of the earlier failure. */
+const UNPAIRED_TOOL = 'run_code';
 
 export const USAGE = [
   'Usage: node tools/scan-ptc-errors.mjs [--since <days>] [--assist [hours]] [--verbose]',
   '',
   'Read-only scan of local DSH session logs. Groups tool failures into structured',
   'diagnostic markers, host error codes, or one unknown bucket. No files are written.',
+  'Root tool/result markers (model-facing feedback) and subcall log-only markers are',
+  'reported separately; no combined help rate is computed. A later same-tool completion',
+  'is only a time-adjacent observation, never a recovery or benefit; run_code is not paired.',
   '',
   'Options:',
   '  --since <days>     count only events whose time is within the last <days> days',
   '                     (default: all recorded events up to now)',
-  '  --assist [hours]   also report failures in the last <hours> hours (default 24) and',
-  '                     how many carry a structured diagnostic marker',
-  '  --verbose          include tool-level proxy detail and skipped-record counters',
+  '  --assist [hours]   also show per-source failure marker counts for the last <hours>',
+  '                     hours (default 24); root result markers and subcall log-only',
+  '                     markers stay separate and are never combined into one rate',
+  '  --verbose          include tool-level adjacency detail and skipped-record counters',
   '  --init             removed: print migration guidance, do not scan or write',
   '  --help             print this help',
 ].join('\n');
@@ -166,7 +178,7 @@ function addGroup(state, key) {
 
 function addFailure(state, marker, code, tool) {
   state.failures += 1;
-  // Count valid markers independently of group folding so the assist ratio stays accurate.
+  // Count valid markers independently of group folding so per-source marker counts stay accurate.
   if (marker !== undefined) state.marked += 1;
   const key = marker !== undefined
     ? 'marker:' + marker.category + '/' + marker.action
@@ -184,13 +196,16 @@ function addFailure(state, marker, code, tool) {
     state.tools.set(tool, entry);
   }
   entry.failures += 1;
-  // Only the immediately following completion of the same tool decides this failure's proxy.
+  // Only the immediately following completion of the same tool decides this failure's
+  // time-adjacent observation. run_code is deliberately never paired: its next successful
+  // call may be an unrelated program, so it must not be shown as a recovery or benefit.
+  if (tool === UNPAIRED_TOOL) return;
   if (entry.pending) entry.nextFailed += 1;
   entry.pending = true;
 }
 
 function addSuccess(state, tool) {
-  if (tool === undefined) return;
+  if (tool === undefined || tool === UNPAIRED_TOOL) return;
   const entry = state.tools.get(tool);
   if (entry !== undefined && entry.pending) {
     entry.nextSucceeded += 1;
@@ -209,16 +224,21 @@ function finalizeSource(state) {
     }))
     .sort((left, right) => right.count - left.count || (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
   const tools = [...state.tools.entries()]
-    .map(([name, entry]) => ({
-      name,
-      failures: entry.failures,
-      nextSucceeded: entry.nextSucceeded,
-      nextFailed: entry.nextFailed,
-      noNext: entry.failures - entry.nextSucceeded - entry.nextFailed,
-    }))
+    .map(([name, entry]) => {
+      const proxyEligible = name !== UNPAIRED_TOOL;
+      return {
+        name,
+        failures: entry.failures,
+        nextSucceeded: proxyEligible ? entry.nextSucceeded : 0,
+        nextFailed: proxyEligible ? entry.nextFailed : 0,
+        noNext: proxyEligible ? entry.failures - entry.nextSucceeded - entry.nextFailed : 0,
+        proxyEligible,
+      };
+    })
     .sort((left, right) => right.failures - left.failures || (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
   const marked = state.marked;
   const knownToolFailures = tools.reduce((sum, tool) => sum + tool.failures, 0);
+  const proxyEligibleFailures = tools.reduce((sum, tool) => sum + (tool.proxyEligible ? tool.failures : 0), 0);
   const nextSucceeded = tools.reduce((sum, tool) => sum + tool.nextSucceeded, 0);
   const nextFailed = tools.reduce((sum, tool) => sum + tool.nextFailed, 0);
   const noNext = tools.reduce((sum, tool) => sum + tool.noNext, 0);
@@ -234,6 +254,7 @@ function finalizeSource(state) {
     groupOverflow: state.groupOverflow,
     tools,
     knownToolFailures,
+    proxyEligibleFailures,
     unknownToolFailures: state.unknownTool,
     toolOverflow: state.toolOverflow,
     proxy: { nextSucceeded, nextFailed, noNext },
@@ -373,7 +394,7 @@ function routeCompletion(event, context) {
   const inAssist = context.assist !== null && event.time >= context.assistCutoff && event.time <= context.now;
   if (!inScan && !inAssist) return;
   // Only the plugin-appended final standalone text block counts. Marker-looking text
-  // in raw tool output or a nested error forwarded as one body must not look assisted.
+  // in raw tool output or a nested error forwarded as one body must not count as a marker.
   const marker = parseDiagnosticBlock(event.content);
   // A failure never counts as recovered, even if its text carries a recovered marker.
   const failureMarker = event.failed && marker !== undefined && marker.action !== 'recovered' ? marker : undefined;
@@ -391,8 +412,8 @@ function applyCompletion(state, event, marker, recovery) {
 }
 
 /**
- * End one session log's contribution to the next-call proxy. A pending failure must not
- * be resolved by a same-named tool call from a different session log or time window.
+ * End one session log's contribution to time-adjacent observations. A pending failure must
+ * not be resolved by a same-named tool call from a different session log or time window.
  */
 function finishLog(context) {
   for (const window of [context.scan, context.assist]) {
@@ -522,30 +543,49 @@ export function scanSessions(options = {}) {
 }
 
 function formatSource(label, source, verbose) {
+  const root = label === 'result';
   const out = [];
   if (source.failures === 0) {
     out.push(label + ': no failures');
   } else {
     out.push(label + ': ' + source.failures + ' failure(s), ' + source.distinctGroups + ' group(s), ' + source.repeats + ' repeat(s) (same-group only)');
+  }
+  out.push(root
+    ? '  channel: root tool/result (model-facing failure feedback; historical same-protocol markers count)'
+    : '  channel: tool/ptc-dispatch subcall log (log-only observation; not model-facing feedback)');
+  // Root result markers and subcall log-only markers are deliberately never combined:
+  // a subcall marker is a log observation and does not establish that the model saw it.
+  out.push('  ' + (root ? 'root result failure markers: ' : 'subcall log-only failure markers: ')
+    + source.marked + '/' + source.failures + ' failure(s) (unmarked ' + source.unmarked
+    + '); descriptive only, never a success, help, or benefit rate');
+  if (source.failures > 0) {
     const width = Math.max(5, ...source.groups.map(group => group.key.length));
     for (const group of source.groups) {
       out.push('  ' + group.key.padEnd(width) + '  ' + group.count + (group.repeats > 0 ? ' (same-group repeat ' + group.repeats + ')' : ''));
     }
-    out.push('  next same-tool call succeeded (proxy, not a saving): ' + source.proxy.nextSucceeded + '/' + source.knownToolFailures
-      + ' known-tool failure(s); next failed ' + source.proxy.nextFailed + ', no next call ' + source.proxy.noNext
-      + ', unknown tool ' + source.unknownToolFailures);
+    // Older finalized statistics objects do not have the additive eligibility fields.
+    const eligibleFailures = typeof source.proxyEligibleFailures === 'number'
+      ? source.proxyEligibleFailures
+      : source.knownToolFailures;
+    const unpaired = source.knownToolFailures - eligibleFailures;
+    out.push('  time-adjacent later same-tool completion (observation only; not recovery, repair, or benefit; run_code excluded): '
+      + source.proxy.nextSucceeded + '/' + eligibleFailures + ' eligible known-tool failure(s); '
+      + 'next completion succeeded ' + source.proxy.nextSucceeded + ', next completion failed ' + source.proxy.nextFailed
+      + ', no later eligible call ' + source.proxy.noNext + ', unknown tool ' + source.unknownToolFailures
+      + (unpaired > 0 ? ', run_code failure(s) excluded ' + unpaired : ''));
     if (verbose) {
       if (source.tools.length === 0) out.push('  tool detail (' + label + '): none');
       else {
         out.push('  tool detail (' + label + '):');
         for (const tool of source.tools) {
           out.push('    ' + tool.name + '  failures=' + tool.failures + ' nextSucceeded=' + tool.nextSucceeded
-            + ' nextFailed=' + tool.nextFailed + ' noNext=' + tool.noNext);
+            + ' nextFailed=' + tool.nextFailed + ' noNext=' + tool.noNext
+            + (tool.proxyEligible === false ? ' (excluded from adjacency pairing)' : ''));
         }
       }
     }
   }
-  out.push('  recovered markers on successful calls: ' + source.recoveries + ' (not counted as failures or in the assistance denominator)');
+  out.push('  recovered markers on successful calls: ' + source.recoveries + ' (counted separately per source; not counted as failures; excluded from failure-marker counts and denominators)');
   return out;
 }
 
@@ -561,27 +601,24 @@ export function formatReport(stats, options = {}) {
   out.push(stats.scanCutoff === null
     ? 'window: all events with time <= ' + iso(stats.now)
     : 'window: last ' + stats.sinceDays + ' day(s), event time >= ' + iso(stats.scanCutoff) + ' and <= ' + iso(stats.now));
+  out.push('source split: tool/result rows are root feedback (model-facing; historical same-protocol markers count); tool/ptc-dispatch rows are subcall log-only observations; counts are never combined into one rate');
   out.push('');
   out.push(...formatSource('result', stats.scan.result, verbose));
   out.push('');
   out.push(...formatSource('subcall', stats.scan.subcall, verbose));
   if (stats.assist !== null) {
     out.push('');
-    out.push('assist window: last ' + stats.assistHours + 'h, event time >= ' + iso(stats.assistCutoff) + ' and <= ' + iso(stats.now));
-    const total = stats.assist.result.failures + stats.assist.subcall.failures;
-    const marked = stats.assist.result.marked + stats.assist.subcall.marked;
-    out.push('failures carrying a structured diagnostic marker: ' + marked + '/' + total
-      + (total === 0 ? '' : ' (' + Math.round((marked / total) * 100) + '%)')
-      + '; unmarked failures are not counted as assisted; the denominator is all failures in this window');
+    out.push('assist window: last ' + stats.assistHours + 'h, event time >= ' + iso(stats.assistCutoff) + ' and <= ' + iso(stats.now) + '; per-source marker counts only');
     out.push(...formatSource('result', stats.assist.result, verbose));
     out.push(...formatSource('subcall', stats.assist.subcall, verbose));
   }
   out.push('');
-  out.push('markers: suggested = advice, candidate = validated shadow candidate not executed, recovered = runtime recovery on a successful call');
+  out.push('markers: suggested = advice, candidate = validated shadow candidate not executed, recovered = runtime recovery on a successful call; marker counts are descriptive and not a success, help, or benefit rate');
   out.push('repeats: same-group repeats only; the unknown bucket and the overflow other bucket never count as repeats, and repeats do not establish retries or a shared root cause');
-  out.push('next-call proxy: a later successful call of the same tool in the same source and session log; not a measured saving');
-  out.push('assistance denominator: all failures in the assist window (marked + unmarked); recovered successes are not part of failure counts or this denominator');
+  out.push('time-adjacent observation: a later completion of the same non-run_code tool in the same source and session log; it is not a recovery, repair, saving, help rate, or causal evidence; run_code is excluded because a later successful run_code call may run an unrelated program');
+  out.push('assist window: root result markers and subcall log-only markers are reported per source and never merged; each source denominator is its own failures in that window; recovered successes are not included');
   out.push('recoveries are counted only on successful calls; failed results are never counted as recovered');
+  out.push('no model A/B comparison is performed; these counts and observations do not establish reduced correction cost, recovery, or benefit');
   if (verbose) {
     const overflow = window => 'result=' + window.result.groupOverflow + '/' + window.result.toolOverflow
       + ' subcall=' + window.subcall.groupOverflow + '/' + window.subcall.toolOverflow;

@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import * as plugin from '../lib/index.js';
-import { parseDiagnostic, renderDiagnostic } from '../lib/diagnostics.js';
+import { parseDiagnostic, parseDiagnosticBlock, renderDiagnostic } from '../lib/diagnostics.js';
+import { captureFailureResult, failureResultUnchanged } from '../lib/feedback.js';
 
 const { classify, advertisesEscalation, resolveConfig, watchesEscalation, apply, DEFAULT_TOOLS } = plugin;
 
@@ -39,6 +40,7 @@ const READ_DEFINITION = {
 function harness({ runtime, definitions = {}, sandboxPolicy, effect = true } = {}) {
   const listeners = new Map();
   const cleanups = [];
+  const gets = [];
   const logs = { info: [], warn: [], debug: [] };
   const ctx = {
     on(event, listener) {
@@ -53,6 +55,7 @@ function harness({ runtime, definitions = {}, sandboxPolicy, effect = true } = {
     },
     tools: { get: name => definitions[name] },
     get(name) {
+      gets.push(name);
       if (name === 'ptcRuntime') return runtime;
       if (name === 'sandboxPolicy') return sandboxPolicy;
       return undefined;
@@ -89,16 +92,20 @@ function harness({ runtime, definitions = {}, sandboxPolicy, effect = true } = {
     };
     return step();
   };
+  const emit = (event, ...args) => {
+    for (const listener of [...(listeners.get(event) ?? [])]) listener(...args);
+  };
   const post = (exec, result) => waterfall('tools/post-execute', exec, result);
   const run = async (event, exec) => {
     const decision = await waterfall(event, exec);
     assert.equal(decision?.kind, 'accept', 'the waterfall must complete');
     return exec;
   };
+  const emitResult = (exec, result) => emit('tools/result', exec, result);
   const dispose = async () => {
     while (cleanups.length > 0) await cleanups.pop()();
   };
-  return { ctx, logs, listeners, post, run, dispose, count: event => (listeners.get(event) ?? []).length };
+  return { ctx, logs, gets, listeners, post, run, emit, emitResult, dispose, count: event => (listeners.get(event) ?? []).length };
 }
 
 function deepFreeze(value, seen = new Set()) {
@@ -112,13 +119,14 @@ function deepFreeze(value, seen = new Set()) {
 }
 
 function blockText(decision) {
-  return decision.feedback.map(block => block.type === 'text' ? block.text : '[' + block.type + ' content]').join('\n');
+  return (decision?.feedback ?? []).map(block => block.type === 'text' ? block.text : '[' + block.type + ' content]').join('\n');
 }
 
 function contentText(decision) {
-  if (decision.kind === 'block') return blockText(decision);
-  if (!Array.isArray(decision.content)) return '';
-  return decision.content.map(block => block.type === 'text' ? block.text : '[' + block.type + ' content]').join('\n');
+  if (Array.isArray(decision?.content)) {
+    return decision.content.map(block => block.type === 'text' ? block.text : '[' + block.type + ' content]').join('\n');
+  }
+  return '';
 }
 
 function countMarkers(text) {
@@ -129,6 +137,19 @@ function countMarkers(text) {
 
 function userContext(label) {
   return { role: 'user', content: [{ type: 'text', text: label }] };
+}
+
+/** Mirror the host's native accept application: only content/value/contexts change. */
+function acceptedResult(result, decision) {
+  const next = { ...result };
+  if (Object.hasOwn(decision, 'value')) next.value = decision.value;
+  if (Object.hasOwn(decision, 'content')) next.content = decision.content;
+  const contexts = [
+    ...(Array.isArray(result.additionalContexts) ? result.additionalContexts : []),
+    ...(Array.isArray(decision.additionalContexts) ? decision.additionalContexts : []),
+  ];
+  if (contexts.length > 0) next.additionalContexts = contexts;
+  return next;
 }
 
 /** A failure whose missing required field is always diagnosable without a host validator. */
@@ -154,6 +175,28 @@ function unknownFailure(callId = 'b1') {
       error: { message },
       content: [{ type: 'text', text: 'Error: ' + message }],
     },
+  };
+}
+
+function rootExec(token = Symbol('root'), code = 'await tools.read({});') {
+  return {
+    name: 'run_code', callId: 'root-call', parent: undefined, token, arguments: { code },
+    definition: { name: 'run_code', parameters: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] } },
+  };
+}
+
+function childExec(root, name, args, definition, token = Symbol('child')) {
+  return {
+    name, callId: name + '-call', token, parent: { token: root.token, host: undefined }, arguments: args, definition,
+  };
+}
+
+function rootToolCallFailure(childMessage, { stack = '\n    at runBinding (file:///worker.js:1:1)' } = {}) {
+  const message = 'code run failed (exception): ToolCallError: ' + childMessage + stack;
+  return {
+    isError: true,
+    error: { message, info: { name: 'CodeRunFailedError', code: 'CODE_RUN_FAILED' } },
+    content: [{ type: 'text', text: 'Error: ' + message }],
   };
 }
 
@@ -260,15 +303,32 @@ describe('resolveConfig', () => {
     argRepair: true,
     unboundedInteractive: false,
     recoverEnvironment: false,
+    waitForUser: true,
     interactiveTools: ['ask_user_question', 'wait_agent', 'trellis_wait'],
     approvalFields: ['sandbox_permissions'],
     blockingFields: ['timeoutMs', 'wait'],
   };
 
-  it('defaults to diagnostics only with every compatibility opt-in off', () => {
+  it('defaults to question waiting with every legacy compatibility opt-in off', () => {
     assert.deepEqual(resolveConfig(undefined), DEFAULTS);
     assert.deepEqual(resolveConfig({}), DEFAULTS);
+    assert.equal(resolveConfig(undefined).waitForUser, true);
+    for (const key of ['ptcNoArgs', 'unboundedInteractive', 'recoverEnvironment']) {
+      assert.equal(DEFAULTS[key], false, key + ' stays opt-in');
+    }
     assert.equal(DEFAULT_TOOLS.includes('run_code'), true);
+  });
+
+  it('keeps waitForUser independent from the legacy compatibility switches', () => {
+    const disabled = resolveConfig({ waitForUser: false });
+    assert.equal(disabled.waitForUser, false);
+    for (const key of ['ptcNoArgs', 'unboundedInteractive', 'recoverEnvironment']) {
+      assert.equal(disabled[key], false, key + ' remains off');
+    }
+    assert.deepEqual(resolveConfig({ waitForUser: false }), { ...DEFAULTS, waitForUser: false });
+    for (const key of ['ptcNoArgs', 'unboundedInteractive', 'recoverEnvironment']) {
+      assert.equal(resolveConfig({ [key]: true }).waitForUser, true, key + ' does not disable question waiting');
+    }
   });
 
   it('trims, de-duplicates, and rejects a non-array', () => {
@@ -286,10 +346,12 @@ describe('resolveConfig', () => {
     assert.deepEqual(resolveConfig({ argRepair: false }), { ...DEFAULTS, argRepair: false });
     assert.deepEqual(resolveConfig({ unboundedInteractive: true }), { ...DEFAULTS, unboundedInteractive: true });
     assert.deepEqual(resolveConfig({ recoverEnvironment: true }), { ...DEFAULTS, recoverEnvironment: true });
+    assert.deepEqual(resolveConfig({ waitForUser: false }), { ...DEFAULTS, waitForUser: false });
+    assert.deepEqual(resolveConfig({ waitForUser: true }), DEFAULTS);
     assert.deepEqual(resolveConfig({ interactiveTools: ['my_ask', 'my_ask'] }), { ...DEFAULTS, interactiveTools: ['my_ask'] });
     assert.deepEqual(resolveConfig({ approvalFields: [' escalated '] }), { ...DEFAULTS, approvalFields: ['escalated'] });
     assert.deepEqual(resolveConfig({ blockingFields: [' wait '] }), { ...DEFAULTS, blockingFields: ['wait'] });
-    for (const key of ['ptcNoArgs', 'syntaxCheck', 'syntaxRepair', 'argRepair', 'unboundedInteractive', 'recoverEnvironment']) {
+    for (const key of ['ptcNoArgs', 'syntaxCheck', 'syntaxRepair', 'argRepair', 'unboundedInteractive', 'recoverEnvironment', 'waitForUser']) {
       assert.throws(() => resolveConfig({ [key]: 'yes' }), /must be a boolean/, key);
     }
   });
@@ -300,71 +362,106 @@ describe('resolveConfig', () => {
 });
 
 describe('apply lifecycle', () => {
-  it('registers only the post-execute listener when no compatibility opt-in is on', () => {
+  it('keeps pure diagnostics when waitForUser is false and every legacy opt-in is off', () => {
     for (const config of [
-      undefined,
-      { ptcNoArgs: false, unboundedInteractive: false, recoverEnvironment: false },
-      { argRepair: false, syntaxCheck: false, syntaxRepair: false, tools: [] },
+      { waitForUser: false },
+      { waitForUser: false, ptcNoArgs: false, unboundedInteractive: false, recoverEnvironment: false },
+      { waitForUser: false, argRepair: false, syntaxCheck: false, syntaxRepair: false, tools: [] },
     ]) {
       const h = harness();
       apply(h.ctx, config);
       assert.equal(h.count('tools/pre-execute'), 0, JSON.stringify(config));
       assert.equal(h.count('tools/execute'), 0, JSON.stringify(config));
       assert.equal(h.count('tools/post-execute'), 1, JSON.stringify(config));
+      assert.equal(h.count('tools/result'), 1, JSON.stringify(config));
+      assert.deepEqual(h.gets.filter(name => name === 'ptcRuntime'), [], 'pure diagnostics must not read the runtime');
     }
   });
 
-  it('leaves compatibility opt-in hooks to the runtime adapter', () => {
-    for (const config of [{ ptcNoArgs: true }, { unboundedInteractive: true }, { recoverEnvironment: true }]) {
+  it('enables the default question-wait guard through the runtime adapter', async () => {
+    for (const config of [
+      undefined,
+      {},
+      { waitForUser: true },
+      { ptcNoArgs: true },
+      { unboundedInteractive: true },
+      { recoverEnvironment: true },
+    ]) {
+      const h = harness();
+      apply(h.ctx, config);
+      assert.equal(h.count('tools/pre-execute'), 0, JSON.stringify(config));
+      assert.ok(h.count('tools/execute') >= 1, JSON.stringify(config) + ': waitForUser is on by default');
+      assert.equal(h.count('tools/post-execute'), 1, JSON.stringify(config));
+      assert.equal(h.count('tools/result'), 1, JSON.stringify(config));
+      await h.dispose();
+      assert.equal(h.count('tools/execute'), 0, JSON.stringify(config) + ': disposal removes the runtime observer');
+    }
+  });
+
+  it('keeps legacy compatibility opt-in hooks independent of waitForUser', () => {
+    for (const config of [
+      { waitForUser: false, ptcNoArgs: true },
+      { waitForUser: false, unboundedInteractive: true },
+      { waitForUser: false, recoverEnvironment: true },
+    ]) {
       const h = harness();
       apply(h.ctx, config);
       assert.equal(h.count('tools/pre-execute'), 0, JSON.stringify(config));
       assert.equal(h.count('tools/post-execute'), 1, JSON.stringify(config));
+      assert.equal(h.count('tools/result'), 1, JSON.stringify(config));
+      assert.ok(h.count('tools/execute') >= 1, JSON.stringify(config) + ': legacy opt-ins still own a dispatch observer');
     }
   });
 
-  it('validates config before installing anything', () => {
-    const h = harness();
-    assert.throws(() => apply(h.ctx, { recoverEnvironment: 'yes' }), /must be a boolean/);
-    assert.equal(h.count('tools/post-execute'), 0);
+  it('validates config before installing any listener or compatibility adapter', () => {
+    for (const config of [{ ptcNoArgs: 'yes' }, { waitForUser: 'yes' }]) {
+      const h = harness();
+      assert.throws(() => apply(h.ctx, config), /must be a boolean/);
+      assert.equal(h.count('tools/post-execute'), 0, JSON.stringify(config));
+      assert.equal(h.count('tools/result'), 0, JSON.stringify(config));
+      assert.equal(h.count('tools/execute'), 0, JSON.stringify(config));
+      assert.deepEqual(h.gets, [], 'invalid config is rejected before reading services');
+    }
   });
 
-  it('removes the listener on dispose', async () => {
+  it('removes both listeners and clears association state on disposal', async () => {
     const h = harness();
-    apply(h.ctx, undefined);
+    apply(h.ctx, { waitForUser: false });
     assert.equal(h.count('tools/post-execute'), 1);
+    assert.equal(h.count('tools/result'), 1);
     await h.dispose();
     assert.equal(h.count('tools/post-execute'), 0);
-    const { exec, result } = missingArgumentFailure();
-    assert.deepEqual(await h.post(exec, result), { kind: 'accept' });
+    assert.equal(h.count('tools/result'), 0);
+    assert.doesNotThrow(() => h.emitResult({ name: 'bash', callId: 'after' }, { isError: false }));
   });
 
   it('works without an effect hook to record disposal', async () => {
     const h = harness({ effect: false });
-    apply(h.ctx, undefined);
-    const { exec, result } = missingArgumentFailure();
+    apply(h.ctx, { waitForUser: false, argRepair: false, syntaxCheck: false, tools: [] });
+    const { exec, result } = missingArgumentFailure('no-effect');
     const decision = await h.post(exec, result);
-    assert.equal(decision.kind, 'block');
+    assert.equal(decision.kind, 'accept');
+    assert.deepEqual(parseDiagnosticBlock(decision.content), undefined, 'all advice switches are off');
+    assert.equal(h.count('tools/execute'), 0, 'waitForUser:false keeps the runtime inert');
+    assert.equal(h.count('tools/post-execute'), 1);
+    assert.equal(h.count('tools/result'), 1);
   });
 });
 
 describe('read-only execution contract', () => {
   it('never rewrites valid arguments or installs call-mutating hooks', async () => {
-    const initializers = [];
-    const runtime = { language: 'typescript', programFormat: 'function-body', registerEnvironmentInitializer: text => initializers.push(text) };
-    const h = harness({ runtime });
-    apply(h.ctx, undefined);
-    const args = { command: 'pwd', sandbox_permissions: 'workspace-write', justification: 'x', timeoutMs: 5 };
+    const h = harness();
+    apply(h.ctx, { waitForUser: false });
+    const args = { command: 'ls', description: 'List' };
+    const exec = { name: 'bash', callId: 'args1', arguments: args };
     const before = structuredClone(args);
-    const exec = { name: 'bash', callId: 'b1', arguments: args };
-    await h.run('tools/pre-execute', exec);
-    assert.equal(exec.arguments, args, 'the arguments object must keep its identity');
-    assert.deepEqual(args, before, 'a legal call is not rewritten');
-    assert.deepEqual(await h.post(exec, { isError: false, content: [{ type: 'text', text: 'ok' }] }), { kind: 'accept' });
+    const result = { isError: false, value: { ok: true }, content: [{ type: 'text', text: 'ok' }] };
+    await h.run('tools/execute', exec);
     assert.equal(exec.arguments, args);
+    assert.deepEqual(exec.arguments, before);
     assert.equal(h.count('tools/pre-execute'), 0);
     assert.equal(h.count('tools/execute'), 0);
-    assert.deepEqual(initializers, [], 'default config must not inject an environment initializer');
+    assert.deepEqual((await h.post(exec, result)), { kind: 'accept' });
   });
 
   it('leaves programs untouched in all four runtime formats', async () => {
@@ -372,7 +469,7 @@ describe('read-only execution contract', () => {
       const initializers = [];
       const runtime = { language: 'typescript', programFormat, registerEnvironmentInitializer: text => initializers.push(text) };
       const h = harness({ runtime });
-      apply(h.ctx, undefined);
+      apply(h.ctx, { waitForUser: false });
       const args = { code: 'const x = { offset: 1, 83 };', description: 'Probe' };
       const before = structuredClone(args);
       const exec = { name: 'run_code', callId: 'fmt-' + programFormat, arguments: args };
@@ -381,7 +478,7 @@ describe('read-only execution contract', () => {
       assert.deepEqual(exec.arguments, before, programFormat + ': no prelude or program rewrite');
       assert.equal(h.count('tools/execute'), 0, programFormat + ': no execute hook');
       assert.equal(h.count('tools/pre-execute'), 0, programFormat + ': no pre-execute hook');
-      assert.deepEqual(initializers, [], programFormat + ': default config must not register an initializer');
+      assert.deepEqual(initializers, [], programFormat + ': pure-diagnostics config must not register an initializer');
     }
   });
 
@@ -393,61 +490,44 @@ describe('read-only execution contract', () => {
     deepFreeze(exec);
     deepFreeze(result);
     const decision = await h.post(exec, result);
-    assert.equal(decision.kind, 'block');
-    assert.equal(parseDiagnostic(blockText(decision))?.category, 'arguments');
+    assert.equal(decision.kind, 'accept');
+    assert.equal(decision.content.length, 2);
+    assert.equal(decision.content[0], result.content[0], 'original blocks are reused');
+    assert.equal(decision.content[0].text, result.content[0].text, 'the Error envelope is preserved');
+    assert.deepEqual(parseDiagnosticBlock(decision.content), { category: 'arguments', action: 'suggested' });
     assert.deepEqual({ args: exec.arguments, result }, snapshot, 'inputs are untouched');
   });
 });
 
 describe('failure diagnostics', () => {
-  it('adds exactly one marker to a recognized failure, preserves the failure, and keeps info', async () => {
+  it('adds one marker through accept.content, keeps every original field, and rejects block/info/context copies', async () => {
     const h = harness();
     apply(h.ctx, undefined);
     const { exec, result } = missingArgumentFailure();
     const args = exec.arguments;
+    const upstream = userContext('upstream');
+    result.additionalContexts = [upstream];
+    result.meta = { trace: 'root-meta' };
     const decision = await h.post(exec, result);
-    assert.equal(decision.kind, 'block');
+    assert.equal(decision.kind, 'accept');
     assert.equal(exec.arguments, args, 'arguments stay untouched');
-    const text = blockText(decision);
-    assert.match(text, /missing required property/, 'the original failure text survives');
-    assert.equal(decision.feedback[0].text, 'invalid arguments: missing required property "file_path"', 'the Error envelope is not duplicated');
-    assert.deepEqual(parseDiagnostic(text), { category: 'arguments', action: 'suggested' });
-    assert.equal(countMarkers(text), 1, 'one failure emits one diagnostic');
-    assert.equal(decision.info, result.error.info, 'the structured failure identity is preserved');
-    assert.equal(Object.hasOwn(decision, 'additionalContexts'), false);
+    assert.equal(decision.content.length, 2);
+    assert.equal(decision.content[0], result.content[0], 'the original Error: block is kept by reference');
+    assert.equal(decision.content[0].text, 'Error: ' + result.error.message);
+    assert.deepEqual(parseDiagnosticBlock(decision.content), { category: 'arguments', action: 'suggested' });
+    assert.equal(countMarkers(contentText(decision)), 1, 'one failure emits one diagnostic');
+    for (const field of ['feedback', 'info', 'error', 'meta', 'isError', 'additionalContexts']) {
+      assert.equal(Object.hasOwn(decision, field), false, field + ' is left to the host');
+    }
+    assert.equal(Object.hasOwn(decision, 'value'), false);
+    const final = acceptedResult(result, decision);
+    assert.equal(final.isError, true);
+    assert.equal(final.error, result.error, 'error/info stay the host value');
+    assert.equal(final.meta, result.meta, 'metadata is preserved by accept');
+    assert.deepEqual(final.additionalContexts, [upstream], 'existing contexts stay on the result');
+    assert.equal(result.content.length, 1, 'the original result content array is untouched');
   });
 
-  it('passes a failed result with result.meta through untouched, preserving metadata', async () => {
-    const h = harness();
-    apply(h.ctx, undefined);
-    const { exec, result } = missingArgumentFailure('meta1');
-    const meta = { traceId: 'keep-me', nested: { ok: true } };
-    result.meta = meta;
-    const downstream = { kind: 'accept', additionalContexts: [userContext('policy')] };
-    h.ctx.on('tools/post-execute', async () => downstream);
-    const decision = await h.post(exec, result);
-    assert.equal(decision, downstream, 'the existing decision is passed through');
-    assert.equal(parseDiagnostic(JSON.stringify(decision)), undefined, 'no diagnostic block is built');
-    assert.equal(result.meta, meta, 'result metadata stays attached to the result');
-  });
-
-  it('strips the Error envelope only from the first non-empty text block', async () => {
-    const h = harness();
-    apply(h.ctx, undefined);
-    const { exec, result } = missingArgumentFailure('blank1');
-    result.content = [
-      { type: 'text', text: '   ' },
-      { type: 'text', text: 'Error: ' + result.error.message },
-      { type: 'text', text: 'Error: later text keeps its prefix' },
-    ];
-    const decision = await h.post(exec, result);
-    assert.equal(decision.kind, 'block');
-    assert.equal(decision.feedback[0].text, '   ', 'the leading whitespace block is preserved');
-    assert.equal(decision.feedback[1].text, result.error.message, 'the first non-empty text loses only the envelope');
-    assert.equal(decision.feedback[2].text, 'Error: later text keeps its prefix', 'later text is untouched');
-    assert.deepEqual(parseDiagnostic(decision.feedback[3].text), { category: 'arguments', action: 'suggested' });
-    assert.equal(countMarkers(blockText(decision)), 1);
-  });
   it('leaves an unknown failure exactly as the downstream decision', async () => {
     const h = harness();
     apply(h.ctx, undefined);
@@ -460,6 +540,26 @@ describe('failure diagnostics', () => {
     assert.equal(parseDiagnostic(result.content[0].text), undefined);
   });
 
+  it('preserves whitespace and Error: prefixes in every original block', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const { exec, result } = missingArgumentFailure('blank1');
+    result.content = [
+      { type: 'text', text: '   ' },
+      { type: 'text', text: 'Error: ' + result.error.message },
+      { type: 'text', text: 'Error: later text keeps its prefix' },
+    ];
+    const decision = await h.post(exec, result);
+    assert.equal(decision.kind, 'accept');
+    assert.equal(decision.content.length, 4);
+    assert.deepEqual(decision.content.slice(0, 3), result.content, 'every original block is unchanged, in order');
+    assert.equal(decision.content[0].text, '   ');
+    assert.equal(decision.content[1].text, 'Error: ' + result.error.message);
+    assert.equal(decision.content[2].text, 'Error: later text keeps its prefix');
+    assert.deepEqual(parseDiagnosticBlock(decision.content), { category: 'arguments', action: 'suggested' });
+    assert.equal(countMarkers(contentText(decision)), 1);
+  });
+
   it('preserves non-text blocks when it appends a diagnostic', async () => {
     const h = harness();
     apply(h.ctx, undefined);
@@ -467,12 +567,12 @@ describe('failure diagnostics', () => {
     const image = { type: 'image', data: 'abc', mimeType: 'image/png' };
     result.content = [{ type: 'text', text: 'Error: ' + result.error.message }, image];
     const decision = await h.post(exec, result);
-    assert.equal(decision.kind, 'block');
-    assert.equal(decision.feedback.length, 3);
-    assert.equal(decision.feedback[0].text, result.error.message);
-    assert.equal(decision.feedback[1], image, 'the non-text block stays in order');
-    assert.deepEqual(parseDiagnostic(decision.feedback[2].text), { category: 'arguments', action: 'suggested' });
-    assert.equal(result.content[0].text, 'Error: ' + result.error.message, 'the original result is not mutated');
+    assert.equal(decision.kind, 'accept');
+    assert.equal(decision.content.length, 3);
+    assert.equal(decision.content[0], result.content[0]);
+    assert.equal(decision.content[1], image, 'the non-text block stays in order');
+    assert.deepEqual(parseDiagnosticBlock(decision.content), { category: 'arguments', action: 'suggested' });
+    assert.equal(result.content.length, 2, 'the original result is not mutated');
   });
 
   it('does not resurrect an emptied or non-text failure body from error.message', async () => {
@@ -498,7 +598,7 @@ describe('failure diagnostics', () => {
     assert.equal(countMarkers(result.content[0].text), 1);
   });
 
-  it('merges result and downstream contexts while keeping info on a diagnostic block', async () => {
+  it('keeps downstream contexts, adds no result contexts, and leaves host merging intact', async () => {
     const { exec, result } = missingArgumentFailure();
     const upstream = userContext('upstream');
     const downstream = userContext('downstream');
@@ -507,10 +607,13 @@ describe('failure diagnostics', () => {
     apply(h.ctx, undefined);
     h.ctx.on('tools/post-execute', async () => ({ kind: 'accept', additionalContexts: [downstream] }));
     const decision = await h.post(exec, result);
-    assert.equal(decision.kind, 'block');
-    assert.deepEqual(decision.additionalContexts, [upstream, downstream]);
-    assert.equal(decision.info, result.error.info);
-    assert.deepEqual(parseDiagnostic(blockText(decision)), { category: 'arguments', action: 'suggested' });
+    assert.equal(decision.kind, 'accept');
+    assert.deepEqual(decision.additionalContexts, [downstream], 'the decision keeps only its own contexts');
+    assert.deepEqual(result.additionalContexts, [upstream], 'the result keeps its own contexts');
+    assert.deepEqual(acceptedResult(result, decision).additionalContexts, [upstream, downstream]);
+    assert.equal(Object.hasOwn(decision, 'info'), false);
+    assert.equal(decision.meta, undefined);
+    assert.deepEqual(parseDiagnosticBlock(decision.content), { category: 'arguments', action: 'suggested' });
   });
 
   it('diagnoses a local missing read with one path diagnostic', async () => {
@@ -526,11 +629,12 @@ describe('failure diagnostics', () => {
       const message = `cannot read "${missing}": not found`;
       const result = { isError: true, error: { message }, content: [{ type: 'text', text: 'Error: ' + message }] };
       const decision = await h.post(exec, result);
-      assert.equal(decision.kind, 'block');
-      const text = blockText(decision);
+      assert.equal(decision.kind, 'accept');
+      const text = contentText(decision);
       assert.match(text, /not found/, 'the original failure survives');
-      assert.deepEqual(parseDiagnostic(text), { category: 'path', action: 'suggested' });
+      assert.deepEqual(parseDiagnosticBlock(decision.content), { category: 'path', action: 'suggested' });
       assert.equal(countMarkers(text), 1);
+      assert.equal(decision.content[0].text, 'Error: ' + message, 'the Error envelope is preserved');
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
@@ -549,10 +653,211 @@ describe('failure diagnostics', () => {
     const result = { isError: true, error: { message }, content: [{ type: 'text', text: 'Error: ' + message }] };
     const decision = await h.post(exec, result);
     assert.equal(exec.arguments.code, code, 'the program is never rewritten');
-    assert.equal(decision.kind, 'block');
-    const marker = parseDiagnostic(blockText(decision));
+    assert.equal(decision.kind, 'accept');
+    const marker = parseDiagnosticBlock(decision.content);
     assert.equal(marker?.category, 'syntax');
     assert.ok(marker.action === 'suggested' || marker.action === 'candidate', 'a parse failure offers evidence, not recovery');
+    assert.equal(decision.content[0].text, 'Error: ' + message);
+  });
+
+  it('leaves structured refusals and cancellations silent', async () => {
+    for (const [message, info] of [
+      ['approval rejected', { name: 'ApprovalError', code: 'APPROVAL_REJECTED' }],
+      ['tool call aborted before dispatch', { name: 'AbortError', code: 'ABORTED_BEFORE_DISPATCH' }],
+    ]) {
+      const h = harness();
+      apply(h.ctx, undefined);
+      const exec = { name: 'read', callId: 'stop', arguments: { file_path: '/tmp/x' } };
+      const result = { isError: true, error: { message, info }, content: [{ type: 'text', text: 'Error: ' + message }] };
+      const decision = await h.post(exec, result);
+      assert.deepEqual(decision, { kind: 'accept' }, message);
+      assert.equal(parseDiagnostic(result.content[0].text), undefined);
+    }
+  });
+
+  it('keeps an aborted direct call silent even when its failure looks like schema validation', async () => {
+    let rootProbes = 0;
+    const sandboxPolicy = { resolve: () => { rootProbes += 1; return { mode: 'danger-full-access', workspaceRoot: '/tmp' }; } };
+    const h = harness({ sandboxPolicy });
+    apply(h.ctx, undefined);
+    const message = 'invalid arguments: missing required property "file_path"';
+    const exec = {
+      name: 'read', callId: 'aborted-schema', arguments: {}, definition: READ_DEFINITION,
+      signal: AbortSignal.abort('stop'),
+    };
+    const result = {
+      isError: true,
+      error: { message, info: { name: 'ToolArgsError', code: 'INVALID_ARGS' } },
+      content: [{ type: 'text', text: 'Error: ' + message }],
+    };
+    const decision = await h.post(exec, result);
+    assert.deepEqual(decision, { kind: 'accept' });
+    assert.equal(parseDiagnosticBlock(decision.content), undefined);
+    assert.equal(parseDiagnostic(result.content[0].text), undefined);
+
+    const missing = 'cannot read "missing.ts": not found';
+    const pathResult = { isError: true, error: { message: missing }, content: [{ type: 'text', text: 'Error: ' + missing }] };
+    const pathDecision = await h.post(
+      { name: 'read', callId: 'aborted-path', arguments: { file_path: 'missing.ts' }, signal: AbortSignal.abort('stop') },
+      pathResult,
+    );
+    assert.deepEqual(pathDecision, { kind: 'accept' });
+    assert.equal(parseDiagnosticBlock(pathDecision.content), undefined);
+    assert.equal(rootProbes, 0, 'the signal is checked before reading a workspace root or file');
+  });
+
+  it('does not append when a downstream listener rewrites the result body in place', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const { exec, result } = missingArgumentFailure('mutated');
+    h.ctx.on('tools/post-execute', async () => {
+      result.content = [{ type: 'text', text: 'REDACTED by policy' }];
+      result.error = { message: 'REDACTED by policy' };
+      return { kind: 'accept' };
+    });
+    const decision = await h.post(exec, result);
+    assert.deepEqual(decision, { kind: 'accept' });
+    assert.equal(parseDiagnosticBlock(result.content), undefined);
+  });
+});
+
+describe('failure snapshot integrity', () => {
+  function nestedFailure(callId) {
+    const { exec, result } = missingArgumentFailure(callId);
+    const contentNested = { secret: 'original', keep: true };
+    const meta = { nested: { secret: 'original', keep: true }, trace: 'root' };
+    const infoDetail = { secret: 'original', keep: true };
+    const context = { ...userContext('upstream'), meta: { nested: { secret: 'original', keep: true } } };
+    const contexts = [context];
+    result.content[0].nested = contentNested;
+    result.error.info.detail = infoDetail;
+    result.meta = meta;
+    result.additionalContexts = contexts;
+    return { exec, result, contentNested, meta, infoDetail, context, contexts };
+  }
+
+  it('stops appending when nested content, error info, meta, or contexts are redacted in place', async () => {
+    const cases = [
+      ['content', fixture => { fixture.contentNested.secret = 'REDACTED'; }],
+      ['meta', fixture => { fixture.meta.nested.secret = 'REDACTED'; }],
+      ['error-info', fixture => { fixture.infoDetail.secret = 'REDACTED'; }],
+      ['contexts', fixture => { fixture.context.meta.nested.secret = 'REDACTED'; }],
+    ];
+    for (const [label, mutate] of cases) {
+      const h = harness();
+      apply(h.ctx, undefined);
+      const fixture = nestedFailure('nested-' + label);
+      const block = fixture.result.content[0];
+      h.ctx.on('tools/post-execute', async () => {
+        mutate(fixture);
+        return { kind: 'accept' };
+      });
+      const decision = await h.post(fixture.exec, fixture.result);
+      assert.deepEqual(decision, { kind: 'accept' }, label);
+      assert.equal(parseDiagnosticBlock(fixture.result.content), undefined, label);
+      assert.equal(fixture.result.content[0], block, label + ': original block reference is kept');
+      assert.equal(fixture.result.meta, fixture.meta, label + ': meta reference is kept');
+      assert.equal(fixture.result.additionalContexts, fixture.contexts, label + ': contexts array is kept');
+      assert.equal(fixture.result.additionalContexts[0], fixture.context, label + ': context reference is kept');
+      const redacted = label === 'content' ? fixture.contentNested.secret
+        : label === 'meta' ? fixture.meta.nested.secret
+          : label === 'error-info' ? fixture.infoDetail.secret
+            : fixture.context.meta.nested.secret;
+      assert.equal(redacted, 'REDACTED', label + ': the mutation really happened');
+    }
+  });
+
+  it('still appends when nested content, error info, meta, and contexts stay unchanged', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const fixture = nestedFailure('nested-intact');
+    const { exec, result } = fixture;
+    const decision = await h.post(exec, result);
+    assert.equal(decision.kind, 'accept');
+    assert.deepEqual(parseDiagnosticBlock(decision.content), { category: 'arguments', action: 'suggested' });
+    assert.equal(decision.content[0], result.content[0], 'original block remains by reference');
+    assert.equal(result.content[0].nested, fixture.contentNested);
+    assert.equal(result.meta, fixture.meta);
+    assert.equal(result.meta.nested.secret, 'original');
+    assert.equal(result.error.info.detail, fixture.infoDetail);
+    assert.equal(result.additionalContexts, fixture.contexts);
+    assert.equal(result.additionalContexts[0], fixture.context);
+    assert.equal(Object.hasOwn(decision, 'meta'), false, 'meta stays on the host result');
+    assert.equal(Object.hasOwn(decision, 'additionalContexts'), false, 'contexts stay on the host result');
+  });
+
+  it('fails closed for accessors, custom serializers, and over-limit nested meta', async () => {
+    let reads = 0;
+    let serialized = 0;
+    const makeMeta = [
+      () => {
+        const nested = { secret: 'original' };
+        Object.defineProperty(nested, 'accessor', {
+          enumerable: true,
+          get() { reads += 1; return 'original'; },
+        });
+        return { nested };
+      },
+      () => ({ nested: { secret: 'original', toJSON() { serialized += 1; return 'REDACTED'; } } }),
+      () => ({ list: Array.from({ length: 1100 }, (_, index) => index) }),
+    ];
+    for (const [index, make] of makeMeta.entries()) {
+      const h = harness();
+      apply(h.ctx, undefined);
+      const { exec, result } = missingArgumentFailure('unsafe-' + index);
+      result.meta = make();
+      const decision = await h.post(exec, result);
+      assert.deepEqual(decision, { kind: 'accept' }, 'unsafe meta ' + index + ' fails closed');
+      assert.equal(parseDiagnosticBlock(result.content), undefined);
+    }
+    assert.equal(reads, 0, 'nested accessors are never executed');
+    assert.equal(serialized, 0, 'custom serializers are never executed');
+  });
+});
+
+describe('failure snapshot descriptors', () => {
+  const FIELD_NAMES = ['isError', 'content', 'error', 'meta', 'additionalContexts'];
+
+  function descriptorFailure() {
+    const { result } = missingArgumentFailure('descriptor');
+    result.meta = { nested: { secret: 'original' } };
+    result.additionalContexts = [userContext('upstream')];
+    return result;
+  }
+
+  function turnIntoGetter(object, key, onRead) {
+    const descriptor = Object.getOwnPropertyDescriptor(object, key);
+    assert.ok(descriptor && 'value' in descriptor, key + ' starts as a data property');
+    Object.defineProperty(object, key, {
+      enumerable: descriptor.enumerable,
+      configurable: true,
+      get() {
+        onRead();
+        return descriptor.value;
+      },
+    });
+  }
+
+  it('reads each top-level failure field through its descriptor during capture', () => {
+    for (const field of FIELD_NAMES) {
+      const result = descriptorFailure();
+      let reads = 0;
+      turnIntoGetter(result, field, () => { reads += 1; });
+      assert.equal(captureFailureResult(result), undefined, field + ' accessor fails closed during capture');
+      assert.equal(reads, 0, field + ' getter is never invoked during capture');
+    }
+  });
+
+  it('reads each top-level failure field through its descriptor when comparing downstream', () => {
+    for (const field of FIELD_NAMES) {
+      const result = descriptorFailure();
+      const baseline = captureFailureResult(result);
+      assert.notEqual(baseline, undefined, 'capture succeeds while fields are data properties');
+      let reads = 0;
+      turnIntoGetter(result, field, () => { reads += 1; });
+      assert.equal(failureResultUnchanged(baseline, result), false, field + ' accessor fails closed during comparison');
+      assert.equal(reads, 0, field + ' getter is never invoked during comparison');
+    }
   });
 });
 
@@ -609,9 +914,9 @@ describe('runtime recovery', () => {
     let runs = 0;
     const released = [];
     const runtime = {
-      retainsState: true,
       language: 'typescript',
       programFormat: 'function-body',
+      retainsState: true,
       resolve(request) { return { ...request, cwd: '/workspace', timeoutMs: 120000 }; },
       async release(target) { released.push(target); },
       async run() {
@@ -630,7 +935,7 @@ describe('runtime recovery', () => {
 
   function runCodeExec(owner, code = '1 + 1', callId = 'rec1') {
     return {
-      name: 'run_code', callId, parent: undefined, agent: owner,
+      name: 'run_code', callId, parent: undefined, token: Symbol('root'), agent: owner,
       arguments: { code }, signal: new AbortController().signal,
     };
   }
@@ -660,62 +965,39 @@ describe('runtime recovery', () => {
 
   it('appends one runtime/recovered diagnostic after a real recovery and consumes the flag', async () => {
     const owner = {};
-    const { runtime, released } = recoverableRuntime();
+    const { runtime, released, runs } = recoverableRuntime();
     const h = harness({ runtime });
     apply(h.ctx, { recoverEnvironment: true });
     try {
       const exec = runCodeExec(owner, '1 + 1', 'rec1');
       await recoverOnce(h, runtime, owner, exec);
-      assert.deepEqual(released, [owner], 'the environment was released once');
-      const decision = await h.post(exec, OK_RESULT);
+      const result = { ...OK_RESULT };
+      const decision = await h.post(exec, result);
       assert.equal(decision.kind, 'accept');
       assert.equal(decision.content.length, 2);
-      assert.equal(decision.content[0].text, 'ok');
-      assert.deepEqual(parseDiagnostic(decision.content[1].text), { category: 'runtime', action: 'recovered' });
-      assert.match(decision.content[1].text, /released and the call was retried/);
-      assert.equal(Object.hasOwn(decision, 'value'), false, 'the accepted value stays in the result');
-      const repeated = await h.post(exec, OK_RESULT);
-      assert.equal(repeated.kind, 'accept');
-      assert.equal(repeated.content, undefined, 'the recovery marker is consumed once');
+      assert.equal(decision.content[0], result.content[0], 'original success content is preserved');
+      assert.deepEqual(parseDiagnosticBlock(decision.content), { category: 'runtime', action: 'recovered' });
+      assert.equal(Object.hasOwn(decision, 'value'), false, 'accept never replaces the value');
+      assert.equal(Object.hasOwn(decision, 'block'), false);
+      const final = acceptedResult(result, decision);
+      assert.deepEqual(final.value, { ok: true }, 'the host keeps the original value');
+      assert.equal(result.content.length, 1, 'the original result is untouched');
+      assert.equal(runs(), 2);
+      assert.deepEqual(released, [owner]);
+      const clean = await h.post(exec, OK_RESULT);
+      assert.deepEqual(clean, { kind: 'accept' }, 'the recovered flag is consumed');
     } finally {
       await h.dispose();
     }
   });
 
-  it('passes through downstream replacements and blocks on a recovered success and still clears the flag', async () => {
-    const cases = [
-      ['content replacement', { kind: 'accept', content: [{ type: 'text', text: 'REDACTED ok' }], additionalContexts: [userContext('policy')] }],
-      ['value replacement', { kind: 'accept', value: { replaced: true }, additionalContexts: [userContext('policy')] }],
-      ['block', { kind: 'block', feedback: [{ type: 'text', text: 'blocked by policy' }], info: { name: 'PolicyError', code: 'POLICY' } }],
-    ];
-    for (const [label, downstream] of cases) {
-      const owner = {};
-      const { runtime } = recoverableRuntime();
-      const h = harness({ runtime });
-      apply(h.ctx, { recoverEnvironment: true });
-      try {
-        const exec = runCodeExec(owner, '1 + 1', 'rec-' + label);
-        await recoverOnce(h, runtime, owner, exec);
-        const off = h.ctx.on('tools/post-execute', async () => downstream);
-        const decision = await h.post(exec, OK_RESULT);
-        off();
-        assert.equal(decision, downstream, label + ': downstream decision is authoritative');
-        assert.equal(parseDiagnostic(contentText(decision)), undefined, label + ': no marker is added');
-        const clean = await h.post(exec, OK_RESULT);
-        assert.deepEqual(clean, { kind: 'accept' }, label + ': the recovery flag was consumed');
-      } finally {
-        await h.dispose();
-      }
-    }
-  });
-
-  it('does not append a second marker to a recovered success that already has one', async () => {
+  it('keeps an existing marker on a successful recovery and still consumes the flag', async () => {
     const owner = {};
     const { runtime } = recoverableRuntime();
     const h = harness({ runtime });
     apply(h.ctx, { recoverEnvironment: true });
     try {
-      const exec = runCodeExec(owner, '1 + 1', 'rec-marked');
+      const exec = runCodeExec(owner, '1 + 1', 'rec-existing');
       await recoverOnce(h, runtime, owner, exec);
       const existing = renderDiagnostic({ category: 'usage', action: 'suggested', message: 'already diagnosed' });
       const result = {
@@ -725,35 +1007,97 @@ describe('runtime recovery', () => {
       const decision = await h.post(exec, result);
       assert.deepEqual(decision, { kind: 'accept' });
       assert.equal(countMarkers(result.content[0].text), 1);
-      const clean = await h.post(exec, { isError: false, value: { ok: true }, content: [{ type: 'text', text: 'ok' }] });
-      assert.deepEqual(clean, { kind: 'accept' }, 'the recovery flag was still consumed');
+      const clean = await h.post(exec, OK_RESULT);
+      assert.deepEqual(clean, { kind: 'accept' }, 'the recovered flag is consumed even when no marker is added');
     } finally {
       await h.dispose();
     }
   });
-  it('keeps failure advice first when the runtime had recovered the environment', async () => {
+
+  it('suppresses the runtime/recovered notice when the root signal aborts after recovery', async () => {
+    const owner = {};
+    const { runtime, released, runs } = recoverableRuntime();
+    const h = harness({ runtime });
+    apply(h.ctx, { recoverEnvironment: true });
+    try {
+      const exec = runCodeExec(owner, '1 + 1', 'rec-aborted-success');
+      const controller = new AbortController();
+      exec.signal = controller.signal;
+      await recoverOnce(h, runtime, owner, exec);
+      assert.equal(runs(), 2, 'the fake runtime really recovered');
+      assert.deepEqual(released, [owner]);
+      controller.abort('stop');
+      const result = { ...OK_RESULT };
+      const decision = await h.post(exec, result);
+      assert.deepEqual(decision, { kind: 'accept' }, 'an aborted call gets no recovery notice');
+      assert.equal(result.content.length, 1);
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  it('passes a downstream content replacement on a recovered call and consumes the flag', async () => {
     const owner = {};
     const { runtime } = recoverableRuntime();
     const h = harness({ runtime });
     apply(h.ctx, { recoverEnvironment: true });
     try {
-      const code = [
-        'const r = await tools.read({ file_path: "/tmp/a.json" });',
-        'const v = JSON.parse(r.lines.map(x => x.text).join("\\n"));',
-      ].join('\n');
-      const exec = runCodeExec(owner, code, 'rec-fail');
+      const exec = runCodeExec(owner, '1 + 1', 'rec-replace');
       await recoverOnce(h, runtime, owner, exec);
-      const message = 'code run failed (exception): SyntaxError: Unterminated string in JSON at position 2034';
+      const downstream = { kind: 'accept', content: [{ type: 'text', text: 'REDACTED success' }] };
+      const off = h.ctx.on('tools/post-execute', async () => downstream);
+      const decision = await h.post(exec, OK_RESULT);
+      assert.equal(decision, downstream, 'downstream replacement remains authoritative');
+      assert.equal(parseDiagnostic(contentText(decision)), undefined);
+      off();
+      const clean = await h.post(exec, OK_RESULT);
+      assert.deepEqual(clean, { kind: 'accept' }, 'the recovered flag was consumed');
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  it('passes a downstream block on a recovered call and consumes the flag', async () => {
+    const owner = {};
+    const { runtime } = recoverableRuntime();
+    const h = harness({ runtime });
+    apply(h.ctx, { recoverEnvironment: true });
+    try {
+      const exec = runCodeExec(owner, '1 + 1', 'rec-block');
+      await recoverOnce(h, runtime, owner, exec);
+      const downstream = { kind: 'block', feedback: [{ type: 'text', text: 'policy blocked success' }] };
+      const off = h.ctx.on('tools/post-execute', async () => downstream);
+      const decision = await h.post(exec, OK_RESULT);
+      assert.equal(decision, downstream);
+      assert.equal(blockText(decision), 'policy blocked success');
+      assert.equal(parseDiagnostic(blockText(decision)), undefined);
+      off();
+      const clean = await h.post(exec, OK_RESULT);
+      assert.deepEqual(clean, { kind: 'accept' });
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  it('keeps failure advice first and folds the environment note into the same marker', async () => {
+    const owner = {};
+    const { runtime } = recoverableRuntime();
+    const h = harness({ runtime });
+    apply(h.ctx, { recoverEnvironment: true });
+    try {
+      const exec = runCodeExec(owner, 'await tools.read();', 'rec-advice');
+      await recoverOnce(h, runtime, owner, exec);
+      const message = 'binding arguments must be lossless JSON';
       const result = { isError: true, error: { message }, content: [{ type: 'text', text: 'Error: ' + message }] };
       const decision = await h.post(exec, result);
-      assert.equal(decision.kind, 'block');
-      const text = blockText(decision);
-      const marker = parseDiagnostic(text);
-      assert.equal(marker?.action, 'suggested', 'a failed call is never marked recovered');
-      assert.notEqual(marker?.category, 'runtime');
-      assert.match(text, /Environment released; variables lost\./, 'the lost environment is noted once');
+      assert.equal(decision.kind, 'accept');
+      const text = contentText(decision);
+      assert.match(text, /no argument|has no lossless JSON snapshot/i, 'the failure advice comes first');
+      assert.deepEqual(parseDiagnosticBlock(decision.content), { category: 'usage', action: 'suggested' });
+      assert.match(text, /Environment released; variables lost\./, 'the shipped environment is not hidden');
       assert.doesNotMatch(text, /retried in a fresh one/, 'the note must not claim the retry succeeded');
-      assert.equal(countMarkers(text), 1);
+      assert.equal(countMarkers(text), 1, 'one marker carries both facts');
+      assert.equal(decision.content[0].text, 'Error: ' + message, 'the Error envelope is preserved');
     } finally {
       await h.dispose();
     }
@@ -770,10 +1114,11 @@ describe('runtime recovery', () => {
       const message = 'code run failed (exception): ReferenceError: quietUnknown is not defined';
       const result = { isError: true, error: { message }, content: [{ type: 'text', text: 'Error: ' + message }] };
       const unknown = await h.post(exec, result);
-      assert.equal(unknown.kind, 'block');
-      const text = blockText(unknown);
+      assert.equal(unknown.kind, 'accept');
+      const text = contentText(unknown);
       assert.match(text, /quietUnknown is not defined/, 'the original failure is preserved');
-      const marker = parseDiagnostic(text);
+      assert.equal(unknown.content[0].text, 'Error: ' + message);
+      const marker = parseDiagnosticBlock(unknown.content);
       assert.equal(marker?.category, 'runtime');
       assert.equal(marker?.action, 'suggested', 'a failed retry is never labeled recovered');
       assert.match(text, /environment variables were reset/i, 'the reset side effect is explained');
@@ -801,18 +1146,19 @@ describe('runtime recovery', () => {
       const message = 'code run failed (syntax error): ' + problem;
       const result = { isError: true, error: { message }, content: [{ type: 'text', text: 'Error: ' + message }] };
       const decision = await h.post(exec, result);
-      assert.equal(decision.kind, 'block');
-      const text = blockText(decision);
-      assert.deepEqual(parseDiagnostic(text), { category: 'syntax', action: 'candidate' });
+      assert.equal(decision.kind, 'accept');
+      const text = contentText(decision);
+      assert.deepEqual(parseDiagnosticBlock(decision.content), { category: 'syntax', action: 'candidate' });
       assert.match(text, /Environment released; variables lost\./, 'the shipped environment is not hidden');
       assert.doesNotMatch(text, /retried in a fresh one/, 'the note must not claim the retry succeeded');
       assert.equal(countMarkers(text), 1, 'no second marker is added');
+      assert.equal(decision.content[0].text, 'Error: ' + message);
     } finally {
       await h.dispose();
     }
   });
 
-  it('keeps result.meta instead of adding the recovery fallback note', async () => {
+  it('keeps result.meta while adding the recovery fallback note', async () => {
     const owner = {};
     const { runtime } = recoverableRuntime();
     const h = harness({ runtime });
@@ -822,15 +1168,61 @@ describe('runtime recovery', () => {
       await recoverOnce(h, runtime, owner, exec);
       const message = 'code run failed (exception): ReferenceError: quietUnknown is not defined';
       const meta = { keep: true };
-      const result = {
-        isError: true, error: { message }, meta,
-        content: [{ type: 'text', text: 'Error: ' + message }],
-      };
+      const result = { isError: true, error: { message }, meta, content: [{ type: 'text', text: 'Error: ' + message }] };
       const decision = await h.post(exec, result);
-      assert.deepEqual(decision, { kind: 'accept' }, 'metadata is not traded for a diagnostic');
-      assert.equal(result.meta, meta);
+      assert.equal(decision.kind, 'accept');
+      assert.equal(result.meta, meta, 'metadata stays on the result');
+      assert.equal(Object.hasOwn(decision, 'meta'), false, 'metadata is not copied onto the decision');
+      assert.deepEqual(parseDiagnosticBlock(decision.content), { category: 'runtime', action: 'suggested' });
+      assert.equal(acceptedResult(result, decision).meta, meta);
+      assert.equal(decision.content[0].text, 'Error: ' + message);
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  it('does not leak the recovery fallback into structured stops or cancelled text', async () => {
+    const cases = [
+      ['abort identity', { message: 'quiet stop', info: { name: 'AbortError', code: 'ABORTED' } }],
+      ['auto-review identity', { message: 'quiet stop', info: { name: 'AutoReviewError', code: 'AUTO_REVIEW_FAILED' } }],
+      ['policy deny identity', { message: 'quiet stop', info: { name: 'PolicyError', code: 'POLICY_DENY' } }],
+      ['tool output identity', { message: 'quiet stop', info: { name: 'ToolOutputError', code: 'TOOL_OUTPUT_INVALID' } }],
+      ['cancellation text', { message: 'tool call aborted before dispatch' }],
+    ];
+    for (const [label, failure] of cases) {
+      const owner = {};
+      const { runtime } = recoverableRuntime();
+      const h = harness({ runtime });
+      apply(h.ctx, { recoverEnvironment: true });
+      try {
+        const exec = runCodeExec(owner, '1 + 1', 'rec-stop-' + label);
+        await recoverOnce(h, runtime, owner, exec);
+        const result = {
+          isError: true, error: failure, content: [{ type: 'text', text: 'Error: ' + failure.message }],
+        };
+        const decision = await h.post(exec, result);
+        assert.deepEqual(decision, { kind: 'accept' }, label + ': no synthetic runtime hint');
+        assert.equal(parseDiagnostic(result.content[0].text), undefined, label);
+      } finally {
+        await h.dispose();
+      }
+    }
+  });
+
+  it('does not add the recovery fallback when the root signal is aborted', async () => {
+    const owner = {};
+    const { runtime } = recoverableRuntime();
+    const h = harness({ runtime });
+    apply(h.ctx, { recoverEnvironment: true });
+    try {
+      const exec = runCodeExec(owner, '1 + 1', 'rec-aborted-failure');
+      await recoverOnce(h, runtime, owner, exec);
+      exec.signal = AbortSignal.abort('stop');
+      const message = 'quiet stop';
+      const result = { isError: true, error: { message }, content: [{ type: 'text', text: 'Error: ' + message }] };
+      const decision = await h.post(exec, result);
+      assert.deepEqual(decision, { kind: 'accept' });
       assert.equal(parseDiagnostic(result.content[0].text), undefined);
-      assert.equal(countMarkers(contentText(decision)), 0);
     } finally {
       await h.dispose();
     }
@@ -855,6 +1247,224 @@ describe('runtime recovery', () => {
   });
 });
 
+describe('child failure association', () => {
+  const CHILD_MESSAGE = 'invalid arguments: missing required property "file_path"';
+
+  function childMissingFailure(root, callId = 'child-1', token = Symbol('child')) {
+    return {
+      exec: { ...childExec(root, 'read', {}, READ_DEFINITION, token), callId },
+      result: {
+        isError: true,
+        error: { message: CHILD_MESSAGE, info: { name: 'HarnessError', code: 'INVALID_ARGUMENTS', reason: 'child-secret' } },
+        content: [{ type: 'text', text: 'Error: ' + CHILD_MESSAGE }],
+        meta: { secret: 'child-meta' },
+      },
+    };
+  }
+
+  async function observeChild(h, child, { finalResult } = {}) {
+    const decision = await h.post(child.exec, child.result);
+    const final = finalResult === undefined ? acceptedResult(child.result, decision) : finalResult;
+    h.emitResult(child.exec, final);
+    return { decision, final };
+  }
+
+  it('diagnoses a uniquely associated uncaught child failure from the child call, preserving the root result', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const root = rootExec();
+    const child = childMissingFailure(root);
+    const childSnapshot = structuredClone(child.result);
+    const childDecision = await h.post(child.exec, child.result);
+    assert.deepEqual(childDecision, { kind: 'accept' }, 'a child call is never rewritten or diagnosed');
+    assert.equal(child.result.content.length, 1);
+    h.emitResult(child.exec, acceptedResult(child.result, childDecision));
+    const rootResult = rootToolCallFailure(CHILD_MESSAGE);
+    rootResult.meta = { trace: 'root-meta' };
+    const upstream = userContext('root-context');
+    rootResult.additionalContexts = [upstream];
+    const rootSnapshot = structuredClone(rootResult);
+    const decision = await h.post(root, rootResult);
+    assert.equal(decision.kind, 'accept');
+    assert.equal(decision.content.length, 2);
+    assert.equal(decision.content[0], rootResult.content[0], 'the original Error: block is preserved by reference');
+    assert.match(decision.content[0].text, /^Error: code run failed \(exception\): ToolCallError: /);
+    assert.deepEqual(parseDiagnosticBlock(decision.content), { category: 'arguments', action: 'suggested' });
+    for (const field of ['feedback', 'info', 'error', 'meta', 'additionalContexts', 'value']) {
+      assert.equal(Object.hasOwn(decision, field), false, field + ' is not copied from the child or result');
+    }
+    const text = contentText(decision);
+    assert.doesNotMatch(text, /child-meta|child-secret|INVALID_ARGUMENTS/, 'child metadata and identity do not leak');
+    assert.deepEqual(child.result, childSnapshot, 'the child result is untouched');
+    assert.deepEqual(rootResult, rootSnapshot, 'the root result is untouched');
+    const final = acceptedResult(rootResult, decision);
+    assert.equal(final.isError, true);
+    assert.equal(final.error, rootResult.error);
+    assert.equal(final.error.info.name, 'CodeRunFailedError');
+    assert.equal(final.meta, rootResult.meta);
+    assert.deepEqual(final.additionalContexts, [upstream]);
+  });
+
+  it('does not diagnose a caught child failure on a successful root and consumes the evidence', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const root = rootExec();
+    const child = childMissingFailure(root);
+    await observeChild(h, child);
+    const success = { isError: false, value: { logs: [], output: 'ok' }, content: [{ type: 'text', text: 'Program completed.' }] };
+    const rootDecision = await h.post(root, success);
+    assert.deepEqual(rootDecision, { kind: 'accept' }, 'a successful root is never diagnosed from a caught child');
+    assert.equal(rootDecision.content, undefined);
+    const laterFailure = rootToolCallFailure(CHILD_MESSAGE);
+    const laterDecision = await h.post(root, laterFailure);
+    assert.deepEqual(laterDecision, { kind: 'accept' }, 'completed evidence is not reused for a later root');
+    assert.equal(parseDiagnosticBlock(laterDecision.content), undefined);
+  });
+
+  it('stays silent when two children could match the same ToolCallError text', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const root = rootExec();
+    const first = childMissingFailure(root, 'child-a', Symbol('child-a'));
+    const second = childMissingFailure(root, 'child-b', Symbol('child-b'));
+    await observeChild(h, first);
+    await observeChild(h, second);
+    const rootResult = rootToolCallFailure(CHILD_MESSAGE);
+    const decision = await h.post(root, rootResult);
+    assert.deepEqual(decision, { kind: 'accept' }, 'ambiguous repeated text is never guessed');
+    assert.equal(parseDiagnosticBlock(decision.content), undefined);
+    assert.equal(rootResult.content.length, 1);
+  });
+
+  it('stays silent when the authoritative child result was rewritten before root settlement', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const root = rootExec();
+    const child = childMissingFailure(root);
+    const rewritten = {
+      ...child.result,
+      content: [{ type: 'text', text: 'Error: REDACTED by policy' }],
+    };
+    await observeChild(h, child, { finalResult: rewritten });
+    const rootResult = rootToolCallFailure(CHILD_MESSAGE);
+    const decision = await h.post(root, rootResult);
+    assert.deepEqual(decision, { kind: 'accept' }, 'a rewritten child result disarms the association');
+    assert.equal(parseDiagnosticBlock(decision.content), undefined);
+  });
+
+  it('stays silent when a downstream listener rewrites a failed child in place before observation', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const root = rootExec();
+    const child = childMissingFailure(root);
+    const redacted = 'invalid arguments: REDACTED child failure';
+    const off = h.ctx.on('tools/post-execute', async (current) => {
+      if (current === child.exec) {
+        child.result.error = { ...child.result.error, message: redacted };
+        child.result.content = [{ type: 'text', text: 'Error: ' + redacted }];
+      }
+      return { kind: 'accept' };
+    });
+    try {
+      const childDecision = await h.post(child.exec, child.result);
+      assert.deepEqual(childDecision, { kind: 'accept' }, 'the child decision itself is never rewritten');
+      h.emitResult(child.exec, child.result);
+      const rootResult = rootToolCallFailure(redacted);
+      const decision = await h.post(root, rootResult);
+      assert.deepEqual(decision, { kind: 'accept' }, 'a child failure changed before observation cannot be diagnosed');
+      assert.equal(parseDiagnosticBlock(decision.content), undefined);
+    } finally {
+      off();
+    }
+  });
+
+  it('stays silent when the associated child has no diagnosis, with no root fallback', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const root = rootExec(Symbol('root'), 'await tools.bash({ command: "false" });');
+    const base = unknownFailure('child-bash');
+    const child = {
+      exec: childExec(root, 'bash', { command: 'false' }, BASH_DEFINITION, Symbol('child-bash')),
+      result: base.result,
+    };
+    await observeChild(h, child);
+    const rootResult = rootToolCallFailure(base.result.error.message);
+    const decision = await h.post(root, rootResult);
+    assert.deepEqual(decision, { kind: 'accept' }, 'confirmed silence is not replaced by a root guess');
+    assert.equal(parseDiagnosticBlock(decision.content), undefined);
+    assert.equal(rootResult.content.length, 1);
+  });
+
+  it('does not use child evidence when the root failure is not that ToolCallError', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const root = rootExec();
+    const child = childMissingFailure(root);
+    await observeChild(h, child);
+    const message = 'code run failed (exception): Error: something else';
+    const rootResult = {
+      isError: true, error: { message, info: { name: 'CodeRunFailedError', code: 'CODE_RUN_FAILED' } },
+      content: [{ type: 'text', text: 'Error: ' + message }],
+    };
+    const decision = await h.post(root, rootResult);
+    assert.deepEqual(decision, { kind: 'accept' }, 'the root wrapper must identify the same child failure');
+    assert.equal(parseDiagnosticBlock(decision.content), undefined);
+  });
+
+  it('keeps the evidence-backed root usage hint for a native pre-dispatch binding failure', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const root = rootExec(Symbol('root'), 'await tools.read();');
+    const rootResult = rootToolCallFailure('binding arguments must be lossless JSON');
+    const decision = await h.post(root, rootResult);
+    assert.equal(decision.kind, 'accept');
+    assert.deepEqual(parseDiagnosticBlock(decision.content), { category: 'usage', action: 'suggested' });
+    assert.equal(decision.content[0].text, rootResult.content[0].text, 'the Error envelope is preserved');
+    assert.equal(decision.content.length, 2);
+    assert.equal(Object.hasOwn(decision, 'info'), false);
+    assert.equal(Object.hasOwn(decision, 'block'), false);
+    assert.doesNotMatch(contentText(decision), /Environment released/, 'no recovery claim without recovery');
+  });
+
+  it('stays silent for a ToolCallError with no child evidence unless it is the exact native binding rejection', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const root = rootExec(Symbol('root'), 'await tools.read();');
+    const rootResult = rootToolCallFailure('TypeError: boom');
+    const decision = await h.post(root, rootResult);
+    assert.deepEqual(decision, { kind: 'accept' }, 'a generic ToolCallError never gets a root diagnosis');
+    assert.equal(parseDiagnosticBlock(decision.content), undefined);
+  });
+
+  it('ignores an early child tools/result event and never matches that child later', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const root = rootExec();
+    const child = childMissingFailure(root);
+    h.emitResult(child.exec, child.result);
+    const childDecision = await h.post(child.exec, child.result);
+    assert.deepEqual(childDecision, { kind: 'accept' });
+    const rootResult = rootToolCallFailure(CHILD_MESSAGE);
+    const decision = await h.post(root, rootResult);
+    assert.deepEqual(decision, { kind: 'accept' }, 'settlement before observation does not confirm a child');
+    assert.equal(parseDiagnosticBlock(decision.content), undefined);
+  });
+
+  it('stays silent when an associated child signal aborts before the root settles', async () => {
+    const h = harness();
+    apply(h.ctx, undefined);
+    const root = rootExec();
+    const child = childMissingFailure(root);
+    await observeChild(h, child);
+    child.exec.signal = AbortSignal.abort('stop');
+    const rootResult = rootToolCallFailure(CHILD_MESSAGE);
+    const decision = await h.post(root, rootResult);
+    assert.deepEqual(decision, { kind: 'accept' }, 'a cancelled child never supplies diagnosis evidence');
+    assert.equal(parseDiagnosticBlock(decision.content), undefined);
+    assert.equal(rootResult.content.length, 1);
+  });
+});
+
 describe('failure isolation', () => {
   it('lets a downstream listener error through instead of calling next twice', async () => {
     const h = harness();
@@ -864,19 +1474,25 @@ describe('failure isolation', () => {
     await assert.rejects(() => h.post(exec, result), /policy listener exploded/);
   });
 
-  it('keeps the failure when a matcher input throws and diagnoses later calls normally', async () => {
+  it('fails closed on an accessor failure field and diagnoses later calls normally', async () => {
     const h = harness();
     apply(h.ctx, undefined);
+    let contentReads = 0;
     const broken = {
       isError: true,
-      get content() { throw new Error('content exploded'); },
+      get content() {
+        contentReads += 1;
+        throw new Error('content exploded');
+      },
       error: { message: 'boom' },
     };
     const decision = await h.post({ name: 'bash', callId: 'x2', arguments: {} }, broken);
     assert.deepEqual(decision, { kind: 'accept' }, 'a diagnostic failure cannot change the outcome');
-    assert.ok(h.logs.warn.some(line => line.includes('content exploded')), 'the skip is reported internally');
+    assert.equal(contentReads, 0, 'an unreadable content field is never invoked');
+    assert.equal(h.logs.warn.some(line => line.includes('content exploded')), false, 'no getter can produce a warning');
     const next = await h.post(missingArgumentFailure().exec, missingArgumentFailure().result);
-    assert.equal(next.kind, 'block', 'the listener still works afterward');
+    assert.equal(next.kind, 'accept', 'the listener still works afterward');
+    assert.deepEqual(parseDiagnosticBlock(next.content), { category: 'arguments', action: 'suggested' });
   });
 
   it('isolates concurrent calls and their contexts', async () => {
@@ -898,18 +1514,20 @@ describe('failure isolation', () => {
       h.post(fast.exec, fast.result),
       h.post(other.exec, other.result),
     ]);
-    assert.equal(slowDecision.kind, 'block');
-    assert.equal(slowDecision.info.code, 'INVALID_ARGUMENTS');
-    assert.deepEqual(slowDecision.additionalContexts, [userContext('upstream:slow'), userContext('downstream:slow')]);
-    assert.deepEqual(parseDiagnostic(blockText(slowDecision)), { category: 'arguments', action: 'suggested' });
+    assert.equal(slowDecision.kind, 'accept');
+    assert.deepEqual(parseDiagnosticBlock(slowDecision.content), { category: 'arguments', action: 'suggested' });
+    assert.deepEqual(slowDecision.additionalContexts, [userContext('downstream:slow')]);
+    assert.deepEqual(slow.result.additionalContexts, [userContext('upstream:slow')]);
+    assert.deepEqual(acceptedResult(slow.result, slowDecision).additionalContexts, [userContext('upstream:slow'), userContext('downstream:slow')]);
     assert.equal(fastDecision.kind, 'accept');
     assert.equal(fastDecision.content, undefined);
     assert.deepEqual(fastDecision.additionalContexts, [userContext('downstream:fast')]);
-    assert.equal(otherDecision.kind, 'block');
-    assert.equal(otherDecision.info.code, 'OTHER');
+    assert.deepEqual(fast.result.additionalContexts, [userContext('upstream:fast')]);
+    assert.equal(otherDecision.kind, 'accept');
+    assert.deepEqual(parseDiagnosticBlock(otherDecision.content), { category: 'arguments', action: 'suggested' });
     assert.deepEqual(otherDecision.additionalContexts, [userContext('downstream:other')]);
-    assert.equal(countMarkers(blockText(slowDecision)), 1);
-    assert.equal(countMarkers(blockText(otherDecision)), 1);
+    assert.equal(countMarkers(contentText(slowDecision)), 1);
+    assert.equal(countMarkers(contentText(otherDecision)), 1);
   });
 
   it('never turns an early refusal into a success or a recovered claim', async () => {

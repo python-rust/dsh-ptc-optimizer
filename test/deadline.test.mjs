@@ -368,6 +368,24 @@ describe('installBoundedInteractiveDeadline', () => {
     }
   });
 
+  it('uses the tools named by the claim outcome instead of the install-time list', () => {
+    const runtime = createRuntime({ maxMs: 900000 });
+    const restore = installBoundedInteractiveDeadline(runtime, {
+      tools: ['bash'],
+      claim: () => ({ bound: true, tools: ['ask_user_question'] }),
+    });
+    assert.equal(runtime.resolve({ program: 'await tools.ask_user_question({})', bindings: bindings() }).timeoutMs, 600000);
+    assert.equal(runtime.resolve({ program: 'await tools.bash({})', bindings: bindings() }).timeoutMs, 120000);
+    restore();
+
+    const disabled = createRuntime({ maxMs: 900000 });
+    installBoundedInteractiveDeadline(disabled, {
+      tools: interactive,
+      claim: () => ({ bound: true, tools: [] }),
+    });
+    assert.equal(disabled.resolve({ program: 'await tools.ask_user_question({})', bindings: bindings() }).timeoutMs, 120000);
+  });
+
   it('keeps a captured wrapper inert after restore while a new owner patches again', () => {
     const runtime = createRuntime({ maxMs: 900000 });
     const original = runtime.resolve;

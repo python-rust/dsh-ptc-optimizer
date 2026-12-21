@@ -10,13 +10,15 @@ for both PTC program formats, and the shape was validated by that project agains
 DSH 0.2.2-rc.x and 0.2.3-alpha.x.
 
 The local integration follows that project's at-most-once environment-initializer approach,
-adapted to this plugin's structure, logging prefix, and tests. It now lives in `lib/runtime.js`
-rather than `lib/index.js`: when `ptcNoArgs` is enabled on a TypeScript `scoped-repl` runtime, it
-imports `ENVIRONMENT_INITIALIZER` from `lib/ptc-noargs.js`, attempts registration once per
-runtime provider through the runtime's `registerEnvironmentInitializer` seam, and keeps the
-returned disposer for unload or provider replacement. Unsupported runtimes and registration
-failures log a warning and skip. The plugin no longer prepends preludes to programs or uses the old
-`tools/execute` rewrite; the copied prelude texts remain in `lib/ptc-noargs.js` byte-for-byte.
+adapted to this plugin's structure, logging prefix, and tests. It lives in
+`lib/runtime-scope.js` and is installed through `lib/runtime.js`: when `ptcNoArgs` is enabled on a
+TypeScript `scoped-repl` runtime, it imports `ENVIRONMENT_INITIALIZER` from `lib/ptc-noargs.js`
+and shares the official `registerEnvironmentInitializer` slot across enabling instances. The
+coordinator reference-counts the slot, attempts registration once per runtime provider, and
+keeps the returned disposer until the last enabling instance releases it or the provider is
+replaced. Unsupported runtimes and registration failures log a warning and skip. The plugin no
+longer prepends preludes to programs or uses an automatic `tools/execute` rewrite; the copied
+prelude texts remain in `lib/ptc-noargs.js` byte-for-byte.
 
 MIT License — Copyright (c) 2026 TLEWA
 

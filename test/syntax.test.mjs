@@ -81,6 +81,13 @@ describe('locateProblem', () => {
     assert.equal(locateProblem('const x = ;', 'Expression expected'), undefined);
   });
 
+  it('gives no location for a stray escape outside a string', () => {
+    const code = 'foo(' + bs + '"ok' + bs + '");';
+    assert.equal(locateProblem(code, String(syntaxProblem(code))), undefined);
+    const earlier = ['const x = ;', code].join('\n');
+    assert.equal(locateProblem(earlier, String(syntaxProblem(earlier))), undefined);
+  });
+
   it('names the line a removal proof points at in a difficult parse', () => {
     const broken = ['const text = ' + tick + '第一行 ' + bs + tick + 'ok' + bs + tick + ' 与 ' + tick + '：这里断了', 'const x = 1;'].join('\n');
     const located = locateProblem(broken, String(syntaxProblem(broken)));
@@ -222,14 +229,17 @@ describe('describeSyntaxFailure', () => {
     const candidate = describeSyntaxFailure(code, { format: 'function-body' }, { candidate: true });
     assert.equal(candidate.action, 'candidate');
     assert.match(candidate.message, /line 2, column \d+/);
+    assert.match(candidate.message, /the candidate edit point, not a parser position/);
     assert.match(candidate.message, /reparses the whole program cleanly/);
     assert.ok(candidate.message.endsWith('not applied or executed.'));
     assert.ok(Array.from(candidate.message).length <= 460);
     assert.equal(/\^/.test(candidate.message), false, 'no caret renderer');
+    assert.doesNotMatch(candidate.message, /does not parse at line/);
     const suggested = describeSyntaxFailure(code, { format: 'function-body' }, { candidate: false });
     assert.equal(suggested.action, 'suggested');
     assert.match(suggested.message, /Fix that spot/);
     assert.doesNotMatch(suggested.message, /reparses the whole program/);
+    assert.doesNotMatch(suggested.message, /\bline \d+|\bcolumn \d+/);
   });
 
   it('names a replacement candidate as replacing, not inserting', () => {
@@ -248,22 +258,60 @@ describe('describeSyntaxFailure', () => {
     assert.equal(/\^/.test(result.message), false);
   });
 
-  it('names the line of a multiline string and offers no candidate', () => {
+  it('reports an unconfirmed mismatched closer only as a clue, not a parser line or column', () => {
+    const code = 'const a = [1}, [2};';
+    for (const config of [{}, { candidate: true }]) {
+      const result = describeSyntaxFailure(code, { format: 'function-body' }, config);
+      assert.equal(result.action, 'suggested');
+      assert.match(result.message, /Expected ',', got '}'/);
+      assert.match(result.message, /A closer may not match the delimiter opened around it/);
+      assert.match(result.message, /no single replacement is proven/);
+      assert.match(result.message, /clue, not a parser position/);
+      assert.match(result.message, /Open and close the delimiters as matched pairs/);
+      assert.doesNotMatch(result.message, /\bline \d+|\bcolumn \d+/);
+      assert.doesNotMatch(result.message, /does not parse at line|Fix that spot|candidate edit|reparses the whole program/);
+      assert.doesNotMatch(result.message, /another syntax error|At least one more/);
+    }
+  });
+
+  it('does not report line 0 for a stray escape on the first line', () => {
+    const code = 'foo(' + bs + '"ok' + bs + '");';
+    const result = describeSyntaxFailure(code, { format: 'function-body' }, { candidate: true });
+    assert.equal(result.action, 'suggested');
+    assert.match(result.message, /Expected unicode escape/);
+    assert.match(result.message, /reports no position/);
+    assert.doesNotMatch(result.message, /line 0/);
+    assert.doesNotMatch(result.message, /does not parse at line/);
+    assert.match(result.message, /clue, not a parser position/);
+    assert.doesNotMatch(result.message, /left open|unclosed string/);
+    const earlier = ['const x = ;', code].join('\n');
+    const mixed = describeSyntaxFailure(earlier, { format: 'function-body' }, { candidate: true });
+    assert.doesNotMatch(mixed.message, /quote that ended/);
+    assert.doesNotMatch(mixed.message, /line 2, column/);
+  });
+
+  it('describes a multiline-string shape as a clue without a line and offers no candidate', () => {
     const code = ['const a = [', '  "one"', '  "two', '];'].join('\n');
     const result = describeSyntaxFailure(code, { format: 'function-body' }, { candidate: true });
     assert.equal(result.action, 'suggested');
-    assert.match(result.message, /line 3, column \d+/);
+    assert.doesNotMatch(result.message, /\bline \d+|\bcolumn \d+/);
+    assert.match(result.message, /A possible clue: this quoted string runs past the end of its line/);
     assert.match(result.message, /raw line break/);
+    assert.match(result.message, /clue, not a parser position/);
+    assert.doesNotMatch(result.message, /At least one more|another syntax error|Fix that spot/);
   });
 
-  it('names the one line whose double quotes do not pair up when there is no position', () => {
+  it('describes odd double quotes as a clue without a line when there is no position', () => {
     const code = ['const a = [', '"one",', '"two".replace("t", "T").slice(0),"].join("' + bs + 'n");', 'inspect(a);'].join('\n');
     const problem = syntaxProblem(code);
     assert.ok(problem !== undefined);
     const result = describeSyntaxFailure(code, { format: 'function-body' }, { candidate: true });
     assert.equal(result.action, 'suggested');
-    assert.match(result.message, /line 3 holds \d+ `"/);
+    assert.match(result.message, /the double quotes do not pair up/);
     assert.match(result.message, /an odd number/);
+    assert.match(result.message, /clue, not a parser position/);
+    assert.doesNotMatch(result.message, /\bline \d+|\bcolumn \d+/);
+    assert.doesNotMatch(result.message, /left open/);
   });
 
   it('names the one line whose double quotes do not pair up', () => {
@@ -285,11 +333,13 @@ describe('describeSyntaxFailure', () => {
     assert.equal(locateProblem(code, syntaxProblem(code, { format: 'script' }), { format: 'script' }), undefined);
   });
 
-  it('reports a line proven by removal without faking a column', () => {
+  it('describes a removal clue without a line or column or a proven error point', () => {
     const code = ['const a = 1', 'const b = 2', 'const c = a b'].join('\n');
     const result = describeSyntaxFailure(code, { format: 'function-body' }, { candidate: true });
-    assert.match(result.message, /proven by removal/);
+    assert.match(result.message, /Removing one line lets the rest of the program parse/);
     assert.match(result.message, /No single proven candidate/);
+    assert.doesNotMatch(result.message, /\bline \d+|\bcolumn \d+/);
+    assert.doesNotMatch(result.message, /does not parse at line|proven by removal|another syntax error|At least one more|Fix that spot/);
     assert.equal(/\^/.test(result.message), false);
   });
 
@@ -299,7 +349,32 @@ describe('describeSyntaxFailure', () => {
     assert.equal(result.action, 'suggested');
     assert.match(result.message, /More than one template boundary/);
     assert.match(result.message, /no single candidate is chosen/);
+    assert.match(result.message, /clue, not a parser position/);
+    assert.doesNotMatch(result.message, /\bline \d+|\bcolumn \d+/);
+    assert.doesNotMatch(result.message, /Fix that spot|another syntax error|At least one more/);
     assert.doesNotMatch(result.message, /reparses the whole program/);
+  });
+
+  it('describes an unclosed template as a clue without a location', () => {
+    const code = 'const r = await tools.bash({ command: ' + tick + 'cd /x", description: "d" });';
+    const result = describeSyntaxFailure(code, { format: 'function-body' }, { candidate: true });
+    assert.equal(result.action, 'suggested');
+    assert.match(result.message, /A template literal may be left open/);
+    assert.match(result.message, /no single closing backtick is proven/);
+    assert.match(result.message, /clue, not a parser position/);
+    assert.match(result.message, /Close the template literal with a backtick/);
+    assert.doesNotMatch(result.message, /\bline \d+|\bcolumn \d+/);
+    assert.doesNotMatch(result.message, /this quote|Fix that spot|another syntax error|At least one more|candidate edit|reparses the whole program/);
+  });
+
+  it('explains unsupported TypeScript erasure without a location or candidate', () => {
+    const result = describeSyntaxFailure('enum Mode { A }', { format: 'function-body' }, { candidate: true });
+    assert.equal(result.action, 'suggested');
+    assert.match(result.message, /ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX/);
+    assert.match(result.message, /cannot erase in strip-only mode/);
+    assert.match(result.message, /TypeScript enum is not supported in strip-only mode/);
+    assert.doesNotMatch(result.message, /line \d+, column/);
+    assert.doesNotMatch(result.message, /candidate edit|reparses the whole program/);
   });
 
   it('judges return and import by the runtime format', () => {

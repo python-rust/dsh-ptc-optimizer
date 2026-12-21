@@ -1,17 +1,43 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { describe, it } from 'node:test';
 
-// Clear the host anchor before importing so the fallback tests are deterministic
-// and the test process never loads a real host installation by accident.
-const savedInstallDir = process.env.DSH_INSTALL_DIR;
-if (savedInstallDir !== undefined) delete process.env.DSH_INSTALL_DIR;
-const argumentsModule = await import('../lib/arguments.js');
-if (savedInstallDir !== undefined) process.env.DSH_INSTALL_DIR = savedInstallDir;
+/** Temporarily remove both trusted host anchors and return the restorer. */
+function isolateHostAnchors() {
+  const savedInstallDir = process.env.DSH_INSTALL_DIR;
+  const savedResources = Object.getOwnPropertyDescriptor(process, 'resourcesPath');
+  delete process.env.DSH_INSTALL_DIR;
+  if (savedResources !== undefined) {
+    if (savedResources.configurable) {
+      Object.defineProperty(process, 'resourcesPath', { ...savedResources, value: undefined });
+    } else if (savedResources.writable) {
+      process.resourcesPath = undefined;
+    } else {
+      throw new Error('cannot isolate process.resourcesPath for no-host tests');
+    }
+  }
+  return () => {
+    if (savedInstallDir === undefined) delete process.env.DSH_INSTALL_DIR;
+    else process.env.DSH_INSTALL_DIR = savedInstallDir;
+    if (savedResources === undefined) return;
+    if (savedResources.configurable) Object.defineProperty(process, 'resourcesPath', savedResources);
+    else if (savedResources.writable) process.resourcesPath = savedResources.value;
+  };
+}
+
+// Deleting DSH_INSTALL_DIR alone leaves Electron's process.resourcesPath host
+// anchor in place. Isolate both for this import, then restore them in finally.
+const restoreHostAnchors = isolateHostAnchors();
+let argumentsModule;
+try {
+  argumentsModule = await import('../lib/arguments.js');
+} finally {
+  restoreHostAnchors();
+}
 const { diagnoseArguments, hostValidator } = argumentsModule;
 const argumentsUrl = new URL('../lib/arguments.js', import.meta.url).href;
 
@@ -54,6 +80,39 @@ function runModuleScript(script, env, cwd) {
     env,
     cwd,
   });
+}
+
+// Child-process counterpart of isolateHostAnchors(). It must run before the
+// module import so neither Electron's resourcesPath nor an inherited install
+// directory can become the host anchor.
+const NO_HOST_ANCHOR_PRELUDE = [
+  "delete process.env.DSH_INSTALL_DIR;",
+  '{',
+  "  const descriptor = Object.getOwnPropertyDescriptor(process, 'resourcesPath');",
+  '  if (descriptor !== undefined) {',
+  "    if (descriptor.configurable) Object.defineProperty(process, 'resourcesPath', { ...descriptor, value: undefined });",
+  '    else if (descriptor.writable) process.resourcesPath = undefined;',
+  "    else throw new Error('cannot isolate process.resourcesPath');",
+  '  }',
+  '}',
+].join('\n');
+
+function noHostScript(lines) {
+  return [NO_HOST_ANCHOR_PRELUDE, ...lines].join('\n');
+}
+
+// Point the Desktop anchor at a fixture before dynamic import. DSH_INSTALL_DIR
+// is removed so this exclusively exercises the resourcesPath branch.
+function desktopScript(resourcesPath, lines) {
+  return [
+    "delete process.env.DSH_INSTALL_DIR;",
+    "if (Object.getOwnPropertyDescriptor(process, 'resourcesPath')?.writable) {",
+    '  process.resourcesPath = ' + JSON.stringify(resourcesPath) + ';',
+    '} else {',
+    "  Object.defineProperty(process, 'resourcesPath', { value: " + JSON.stringify(resourcesPath) + ", configurable: true, enumerable: true, writable: true });",
+    '}',
+    ...lines,
+  ].join('\n');
 }
 
 const HOST_FIXTURE_SOURCE = [
@@ -104,14 +163,13 @@ describe('fallback diagnosis without a complete validator', () => {
   });
 
   it('can be loaded synchronously through require(esm)', () => {
-    const env = process.env.DSH_INSTALL_DIR;
-    delete process.env.DSH_INSTALL_DIR;
+    const restore = isolateHostAnchors();
     try {
       const loaded = createRequire(import.meta.url)('../lib/arguments.js');
       assert.equal(typeof loaded.diagnoseArguments, 'function');
       assert.equal(loaded.hostValidator, undefined);
     } finally {
-      if (env !== undefined) process.env.DSH_INSTALL_DIR = env;
+      restore();
     }
   });
 
@@ -479,6 +537,220 @@ describe('lossless shadow candidates with a complete validator', () => {
   });
 });
 
+describe('read-only validation boundary', () => {
+  it('does not invoke a validator for a direct argument accessor', () => {
+    let reads = 0;
+    let calls = 0;
+    const args = {};
+    Object.defineProperty(args, 'offset', {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return '7';
+      },
+    });
+    const validate = (schema, value) => {
+      calls += 1;
+      return validateRead(value);
+    };
+    const result = diagnoseArguments(READ_DEFINITION, args, validate);
+    assert.equal(reads, 0);
+    assert.equal(calls, 0);
+    assert.equal(result?.action, 'suggested');
+    assert.ok(result.message.includes('file_path'));
+    assert.equal(result.message.includes('offset'), false);
+  });
+
+  it('does not invoke a validator for nested object and array accessors', () => {
+    let reads = 0;
+    let calls = 0;
+    const nested = {};
+    Object.defineProperty(nested, 'limit', {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return '7';
+      },
+    });
+    const item = {};
+    Object.defineProperty(item, 'flag', {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return true;
+      },
+    });
+    const args = { file_path: 'a', offset: '7', options: nested, items: [item] };
+    const schema = {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string' },
+        offset: { type: 'integer' },
+        options: { type: 'object', properties: { limit: { type: 'integer' } } },
+        items: { type: 'array', items: { type: 'object', properties: { flag: { type: 'boolean' } } } },
+      },
+      required: ['file_path'],
+      additionalProperties: false,
+    };
+    const validate = (received, value) => {
+      calls += 1;
+      void value.options?.limit;
+      for (const entry of value.items ?? []) void entry?.flag;
+      return ['invalid'];
+    };
+    const result = diagnoseArguments({ name: 'probe', parameters: schema }, args, validate);
+    assert.equal(reads, 0);
+    assert.equal(calls, 0);
+    assert.equal(result?.action, 'suggested');
+    assert.ok(result.message.includes('offset'));
+  });
+
+  it('does not invoke schema accessors before validation', () => {
+    let reads = 0;
+    let calls = 0;
+    const validate = (receivedSchema) => {
+      calls += 1;
+      if (receivedSchema.properties?.offset) void receivedSchema.properties.offset.type;
+      return ['invalid'];
+    };
+
+    const properties = {};
+    Object.defineProperty(properties, 'offset', {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return { type: 'integer' };
+      },
+    });
+    const mapped = { type: 'object', properties };
+    assert.equal(diagnoseArguments({ parameters: mapped }, { offset: '7' }, validate), undefined);
+
+    const required = [];
+    Object.defineProperty(required, 0, {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return 'file_path';
+      },
+    });
+    const arrayGetter = { type: 'object', properties: { file_path: { type: 'string' } }, required };
+    assert.equal(diagnoseArguments({ parameters: arrayGetter }, { file_path: 'a' }, validate), undefined);
+
+    assert.equal(reads, 0);
+    assert.equal(calls, 0);
+  });
+
+  it('degrades on cyclic or oversized arguments and schemas without validation', () => {
+    let calls = 0;
+    const validate = () => {
+      calls += 1;
+      return ['invalid'];
+    };
+
+    const cyclicArgs = { file_path: 'a', offset: '7' };
+    cyclicArgs.self = cyclicArgs;
+    const argsResult = diagnoseArguments(READ_DEFINITION, cyclicArgs, validate);
+    assert.equal(argsResult?.action, 'suggested');
+
+    const cyclicSchema = { type: 'object', properties: {} };
+    cyclicSchema.properties.self = cyclicSchema;
+    assert.equal(diagnoseArguments({ parameters: cyclicSchema }, { file_path: 'a' }, validate), undefined);
+
+    const largeArgs = { file_path: 'a', offset: '7', blob: new Array(20000).fill(0) };
+    const largeArgsResult = diagnoseArguments(READ_DEFINITION, largeArgs, validate);
+    assert.equal(largeArgsResult?.action, 'suggested');
+
+    const deepArgs = {};
+    let cursor = deepArgs;
+    for (let index = 0; index < 100; index += 1) {
+      cursor.next = {};
+      cursor = cursor.next;
+    }
+    assert.equal(diagnoseArguments({ parameters: { type: 'object' } }, { deep: deepArgs }, validate), undefined);
+
+    const largeSchema = { type: 'object', examples: new Array(20000).fill(0) };
+    assert.equal(diagnoseArguments({ parameters: largeSchema }, { any: 1 }, validate), undefined);
+
+    assert.equal(calls, 0);
+  });
+
+  it('still sends healthy nested JSON data through original and candidate validation', () => {
+    let calls = 0;
+    const offsets = [];
+    const schema = {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string' },
+        offset: { type: 'integer' },
+        meta: {
+          type: 'object',
+          properties: { tags: { type: 'array', items: { type: 'string' } } },
+          additionalProperties: false,
+        },
+      },
+      required: ['file_path'],
+      additionalProperties: true,
+    };
+    const args = Object.freeze({
+      file_path: 'a',
+      offset: '7',
+      meta: Object.freeze({ tags: Object.freeze(['x', 'y']) }),
+    });
+    const validate = (received, value) => {
+      calls += 1;
+      offsets.push(value.offset);
+      return typeof value.offset === 'number' ? [] : ['invalid'];
+    };
+    const result = diagnoseArguments({ name: 'probe', parameters: schema }, args, validate);
+    assert.equal(result?.action, 'candidate');
+    assert.equal(calls, 2);
+    assert.deepEqual(offsets, ['7', 7]);
+    assert.deepEqual(args.meta.tags, ['x', 'y']);
+  });
+
+  it('reads the host-owned parameters getter and still validates its schema data', () => {
+    let definitionReads = 0;
+    const schema = {
+      type: 'object',
+      properties: { limit: { type: 'integer' } },
+      required: ['limit'],
+      additionalProperties: false,
+    };
+    // DSH's run_code definition exposes parameters through a lazy getter. That
+    // host-owned metadata read is required; accessors inside the returned
+    // schema and caller arguments remain forbidden.
+    const definition = {
+      name: 'probe',
+      get parameters() {
+        definitionReads += 1;
+        return schema;
+      },
+    };
+    const validate = (received, value) => (typeof value.limit === 'number' ? [] : ['invalid']);
+    const result = diagnoseArguments(definition, { limit: '5' }, validate);
+    assert.equal(definitionReads, 1);
+    assert.equal(result?.action, 'candidate');
+  });
+
+  it('accepts optional undefined and null-prototype schema members when validating', () => {
+    let calls = 0;
+    const properties = Object.create(null);
+    properties.limit = { type: 'integer', description: undefined };
+    const schema = Object.create(null);
+    schema.type = 'object';
+    schema.properties = properties;
+    schema.required = ['limit'];
+    schema.additionalProperties = false;
+    const validate = (received, value) => {
+      calls += 1;
+      return typeof value.limit === 'number' ? [] : ['invalid'];
+    };
+    const result = diagnoseArguments({ name: 'probe', parameters: schema }, { limit: '5' }, validate);
+    assert.equal(result?.action, 'candidate');
+    assert.equal(calls, 2);
+  });
+});
+
 describe('validator failures and message bounds', () => {
   it('falls back to provable suggestions when the validator throws', () => {
     let calls = 0;
@@ -653,17 +925,77 @@ describe('optional host validator loading', () => {
     }
   });
 
+  it('loads through a Desktop resourcesPath anchor when DSH_INSTALL_DIR is absent', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ptc-args-desktop-'));
+    try {
+      const resources = join(dir, 'Resources');
+      const scope = join(resources, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai');
+      writeFile(join(scope, 'dsh', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh' }));
+      writeFile(
+        join(scope, 'dsh-tools', 'package.json'),
+        JSON.stringify({ name: '@deepseek-ai/dsh-tools', type: 'module', exports: { '.': { default: './index.js' } } }),
+      );
+      writeFile(join(scope, 'dsh-tools', 'index.js'), HOST_FIXTURE_SOURCE);
+      const script = desktopScript(resources, [
+        "const mod = await import(" + JSON.stringify(argumentsUrl) + ");",
+        "const schema = { type: 'object', properties: { limit: { type: 'integer' } }, required: ['limit'], additionalProperties: false };",
+        "const result = mod.diagnoseArguments({ name: 'probe', parameters: schema }, { limit: '5' });",
+        "process.stdout.write(JSON.stringify({ hostValidator: typeof mod.hostValidator, action: result && result.action, loads: globalThis.__hostToolsLoads }));",
+      ]);
+      const child = runModuleScript(script, { ...process.env });
+      assert.equal(child.status, 0, child.stderr);
+      const result = JSON.parse(child.stdout);
+      assert.equal(result.hostValidator, 'function');
+      assert.equal(result.action, 'candidate');
+      assert.equal(result.loads, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the actual Desktop anchor when this Node exposes one', () => {
+    const resourcesPath = process.resourcesPath;
+    const expectedAnchor = typeof resourcesPath === 'string' && resourcesPath !== '' && isAbsolute(resourcesPath)
+      ? join(resourcesPath, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
+      : undefined;
+    const hasDesktopHost = expectedAnchor !== undefined && existsSync(expectedAnchor);
+    if (process.versions.electron !== undefined) {
+      assert.equal(hasDesktopHost, true, 'Electron test runtime must expose the installed Desktop anchor');
+    }
+    const env = { ...process.env };
+    delete env.DSH_INSTALL_DIR;
+    const script = [
+      "delete process.env.DSH_INSTALL_DIR;",
+      "const mod = await import(" + JSON.stringify(argumentsUrl) + ");",
+      "const schema = { type: 'object', properties: { limit: { type: 'integer' }, flag: { type: 'boolean' } }, required: ['limit', 'flag'], additionalProperties: false };",
+      "const good = mod.diagnoseArguments({ name: 'probe', parameters: schema }, { limit: '5', flag: false });",
+      'let reads = 0;',
+      'const args = {};',
+      "Object.defineProperty(args, 'flag', { enumerable: true, get() { reads += 1; return 'false'; } });",
+      "Object.assign(args, { limit: '5' });",
+      "const guarded = mod.diagnoseArguments({ name: 'probe', parameters: schema }, args);",
+      "process.stdout.write(JSON.stringify({ hostValidator: typeof mod.hostValidator, goodAction: good && good.action, guardedAction: guarded && guarded.action, reads }));",
+    ].join('\n');
+    const child = runModuleScript(script, env);
+    assert.equal(child.status, 0, child.stderr);
+    const result = JSON.parse(child.stdout);
+    assert.equal(result.hostValidator, hasDesktopHost ? 'function' : 'undefined');
+    assert.equal(result.goodAction, hasDesktopHost ? 'candidate' : 'suggested');
+    assert.equal(result.guardedAction, 'suggested');
+    assert.equal(result.reads, 0);
+  });
+
   it('degrades when a trusted anchor points at a missing package', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ptc-args-missing-'));
     try {
       const env = { ...process.env };
       delete env.DSH_INSTALL_DIR;
-      const script = [
+      const script = noHostScript([
         "const mod = await import(" + JSON.stringify(argumentsUrl) + ");",
         "const schema = { type: 'object', properties: { limit: { type: 'integer' } } };",
         "const result = mod.diagnoseArguments({ name: 'probe', parameters: schema }, { limit: '5' });",
         "process.stdout.write(JSON.stringify({ hostValidator: typeof mod.hostValidator, action: result && result.action }));",
-      ].join('\n');
+      ]);
       const child = runModuleScript(script, env, dir);
       assert.equal(child.status, 0, child.stderr);
       const result = JSON.parse(child.stdout);
@@ -685,12 +1017,12 @@ describe('optional host validator loading', () => {
       writeFile(join(scope, 'dsh-tools', 'index.js'), HOST_FIXTURE_SOURCE);
       const env = { ...process.env };
       delete env.DSH_INSTALL_DIR;
-      const script = [
+      const script = noHostScript([
         "const mod = await import(" + JSON.stringify(argumentsUrl) + ");",
         "const schema = { type: 'object', properties: { limit: { type: 'integer' } } };",
         "const result = mod.diagnoseArguments({ name: 'probe', parameters: schema }, { limit: '5' });",
         "process.stdout.write(JSON.stringify({ hostValidator: typeof mod.hostValidator, action: result && result.action }));",
-      ].join('\n');
+      ]);
       const child = runModuleScript(script, env, dir);
       assert.equal(child.status, 0, child.stderr);
       const result = JSON.parse(child.stdout);

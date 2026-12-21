@@ -157,9 +157,12 @@ describe('aggregation', () => {
     assert.match(report, /marker:path\/suggested/);
     assert.match(report, /code:UNKNOWN_TOOL/);
     assert.match(report, /code:ABORTED/);
-    assert.match(report, /failures carrying a structured diagnostic marker: 3\/7/);
-    assert.match(report, /43%/);
-    assert.match(report, /unmarked failures are not counted as assisted/);
+    assert.match(report, /root result failure markers: 2\/4 failure\(s\) \(unmarked 2\)/);
+    assert.match(report, /subcall log-only failure markers: 1\/3 failure\(s\) \(unmarked 2\)/);
+    assert.match(report, /assist window: last 1h[^\n]*per-source marker counts only/);
+    assert.doesNotMatch(report, /failures carrying a structured diagnostic marker/);
+    assert.doesNotMatch(report, /assisted/);
+    assert.ok(!report.includes('%'));
     assert.match(report, /marker:arguments\/suggested\s+2 \(same-group repeat 1\)/);
     assert.match(report, /repeats: same-group repeats only/);
     for (const text of [report, JSON.stringify(stats)]) {
@@ -170,7 +173,7 @@ describe('aggregation', () => {
     assert.ok(!report.includes('SUPERSEDED_CODE'));
   }));
 
-  it('does not count fake, stale, malformed, or success-result markers as assisted', () => withTemp(dir => {
+  it('does not count fake, stale, malformed, or success-result markers as markers', () => withTemp(dir => {
     const t0 = NOW - 5 * MINUTE;
     const fakes = [
       'Error: [ptc-diag v1 arguments/suggested] embedded in prose',
@@ -196,7 +199,9 @@ describe('aggregation', () => {
     assert.equal(stats.scan.subcall.failures, 1);
     assert.equal(stats.scan.subcall.marked, 1);
     assert.equal(stats.assist.result.marked, 0);
-    assert.match(formatReport(stats), /failures carrying a structured diagnostic marker: 1\/11/);
+    assert.match(formatReport(stats), /root result failure markers: 0\/10 failure\(s\)/);
+    assert.match(formatReport(stats), /subcall log-only failure markers: 1\/1 failure\(s\)/);
+    assert.doesNotMatch(formatReport(stats), /failures carrying a structured diagnostic marker/);
     assert.ok(!formatReport(stats).includes('embedded in prose'));
   }));
 
@@ -236,8 +241,8 @@ describe('aggregation', () => {
   }));
 });
 
-describe('next-call proxy and pairing', () => {
-  it('pairs tool names only through callId and reports the next same-tool success proxy per source', () => withTemp(dir => {
+describe('time-adjacent pairing', () => {
+  it('pairs tool names only through callId and reports time-adjacent same-tool completions per source', () => withTemp(dir => {
     const t = NOW - 60 * MINUTE;
     const at = step => t + step * 1000;
     writeLog(join(dir, 'sessions'), 'p', 's', [
@@ -264,6 +269,7 @@ describe('next-call proxy and pairing', () => {
     assert.equal(stats.scan.result.knownToolFailures, 4);
     assert.equal(stats.scan.result.unknownToolFailures, 3);
     assert.deepEqual(stats.scan.result.proxy, { nextSucceeded: 2, nextFailed: 1, noNext: 1 });
+    assert.equal(stats.scan.result.proxyEligibleFailures, 4);
     assert.deepEqual(stats.scan.result.tools.map(tool => [tool.name, tool.failures, tool.nextSucceeded, tool.nextFailed, tool.noNext]), [
       ['read', 3, 2, 1, 0],
       ['edit', 1, 0, 0, 1],
@@ -272,7 +278,8 @@ describe('next-call proxy and pairing', () => {
     assert.equal(stats.scan.subcall.knownToolFailures, 1);
     assert.deepEqual(stats.scan.subcall.proxy, { nextSucceeded: 1, nextFailed: 0, noNext: 0 });
     const plain = formatReport(stats, { verbose: false });
-    assert.match(plain, /next same-tool call succeeded \(proxy, not a saving\): 2\/4 known-tool failure\(s\); next failed 1, no next call 1, unknown tool 3/);
+    assert.match(plain, /time-adjacent later same-tool completion \(observation only; not recovery, repair, or benefit; run_code excluded\): 2\/4 eligible known-tool failure\(s\); next completion succeeded 2, next completion failed 1, no later eligible call 1, unknown tool 3/);
+    assert.ok(!plain.includes('next same-tool call succeeded (proxy, not a saving)'));
     assert.match(plain, /subcall: 1 failure\(s\)/);
     assert.ok(!plain.includes('tool detail'));
     const verbose = formatReport(stats, { verbose: true });
@@ -475,12 +482,14 @@ describe('result semantics', () => {
     assert.equal(stats.assist.subcall.recoveries, 1);
     const report = formatReport(stats);
     assert.match(report, /result: 2 failure\(s\), 2 group\(s\), 0 repeat\(s\)/);
-    assert.match(report, /failures carrying a structured diagnostic marker: 1\/3/);
+    assert.match(report, /root result failure markers: 1\/2 failure\(s\) \(unmarked 1\)/);
+    assert.match(report, /subcall log-only failure markers: 0\/1 failure\(s\) \(unmarked 1\)/);
     assert.match(report, /recovered markers on successful calls: 1/);
     assert.match(report, /not counted as failures/);
-    assert.match(report, /the denominator is all failures in this window/);
-    assert.match(report, /assistance denominator: all failures in the assist window \(marked \+ unmarked\); recovered successes are not part of failure counts or this denominator/);
+    assert.match(report, /assist window: root result markers and subcall log-only markers are reported per source and never merged/);
     assert.match(report, /recoveries are counted only on successful calls; failed results are never counted as recovered/);
+    assert.doesNotMatch(report, /failures carrying a structured diagnostic marker/);
+    assert.doesNotMatch(report, /assistance denominator/);
     assert.ok(!report.includes('failed results never count as recovered or as part of the failure denominators'));
     assert.ok(!report.includes('Recovered environment'));
     assert.ok(!report.includes('Should not count'));
@@ -666,7 +675,7 @@ describe('marker provenance', () => {
       resultRecord({ time: at(4), callId: 'r4', content: [{ type: 'text', text: 'Error: raw' }, { type: 'text', text: '\n' + markerOnly }] }),
       resultRecord({ time: at(5), callId: 'r5', content: [{ type: 'text', text: 'Error: raw' }, { type: 'text', text: '\n' + markerOnly + '   ' }] }),
       resultRecord({ time: at(6), callId: 'r6', content: [{ type: 'text', text: 'Error: raw' }, { type: 'text', text: '\n' + markerLine + '\nsecond line' }] }),
-      // A nested error forwarded as one text body is not counted as assisted.
+      // A nested error forwarded as one text body is not counted as a marker.
       resultRecord({ time: at(7), callId: 'r7', content: [{ type: 'text', text: 'Error: outer failed\n\nInner output:\n\n' + innerAdvice }] }),
       // The outer appended block counts, and only it; the nested arguments marker is ignored.
       resultRecord({ time: at(8), callId: 'r8', content: [{ type: 'text', text: 'Error: outer failed\n\nInner output:\n\n' + innerAdvice }, diagnosticBlock({ category: 'path', action: 'suggested' })] }),
@@ -691,9 +700,139 @@ describe('marker provenance', () => {
     assert.equal(stats.assist.result.marked, 2);
     assert.equal(stats.assist.subcall.recoveries, 1);
     const report = formatReport(stats);
-    assert.match(report, /failures carrying a structured diagnostic marker: 2\/8/);
+    assert.match(report, /root result failure markers: 2\/8 failure\(s\) \(unmarked 6\)/);
+    assert.match(report, /subcall log-only failure markers: 0\/0 failure\(s\)/);
+    assert.doesNotMatch(report, /failures carrying a structured diagnostic marker/);
     assert.ok(!report.includes('INNER-RAW-ADVICE'));
     assert.ok(!report.includes('short advice'));
+  }));
+});
+
+describe('root feedback versus subcall log observations', () => {
+  it('displays root result markers and subcall log-only markers separately with no combined rate', () => withTemp(dir => {
+    const t = NOW - 6 * MINUTE;
+    const at = step => t + step * 1000;
+    writeLog(join(dir, 'sessions'), 'p', 's', [
+      callRecord({ time: at(1), callId: 'root-unmarked', name: 'read' }),
+      resultRecord({ time: at(2), callId: 'root-unmarked', text: 'Error: root unmarked' }),
+      callRecord({ time: at(3), callId: 'root-marked', name: 'edit' }),
+      resultRecord({ time: at(4), callId: 'root-marked', text: 'Error: root marked', diagnostic: { category: 'arguments', action: 'suggested' } }),
+      dispatchRecord({ time: at(5), name: 'read', text: 'Error: subcall marked', diagnostic: { category: 'path', action: 'suggested' } }),
+      dispatchRecord({ time: at(6), name: 'read', text: 'Error: subcall unmarked' }),
+    ]);
+    const stats = scan(dir, { assistHours: 1 });
+    assert.equal(stats.scan.result.failures, 2);
+    assert.equal(stats.scan.result.marked, 1);
+    assert.equal(stats.scan.result.unmarked, 1);
+    assert.equal(stats.scan.subcall.failures, 2);
+    assert.equal(stats.scan.subcall.marked, 1);
+    assert.equal(stats.scan.subcall.unmarked, 1);
+    assert.equal(stats.assist.result.marked, 1);
+    assert.equal(stats.assist.subcall.marked, 1);
+    const report = formatReport(stats);
+    assert.match(report, /channel: root tool\/result \(model-facing failure feedback; historical same-protocol markers count\)/);
+    assert.match(report, /channel: tool\/ptc-dispatch subcall log \(log-only observation; not model-facing feedback\)/);
+    assert.match(report, /root result failure markers: 1\/2 failure\(s\) \(unmarked 1\)/);
+    assert.match(report, /subcall log-only failure markers: 1\/2 failure\(s\) \(unmarked 1\)/);
+    assert.equal((report.match(/root result failure markers: 1\/2 failure\(s\)/g) ?? []).length, 2);
+    assert.equal((report.match(/subcall log-only failure markers: 1\/2 failure\(s\)/g) ?? []).length, 2);
+    assert.match(report, /assist window: last 1h[^\n]*per-source marker counts only/);
+    assert.doesNotMatch(report, /failures carrying a structured diagnostic marker/);
+    assert.doesNotMatch(report, /assisted/);
+    assert.ok(!report.includes('%'), 'merged percentages are not reported');
+    assert.ok(!/root result failure markers: 2\/4/.test(report));
+  }));
+
+  it('keeps a subcall-only marker out of root counts and never merges it into a rate', () => withTemp(dir => {
+    const t = NOW - 4 * MINUTE;
+    writeLog(join(dir, 'sessions'), 'p', 's', [
+      callRecord({ time: t, callId: 'root', name: 'read' }),
+      resultRecord({ time: t + 1, callId: 'root', text: 'Error: root unmarked' }),
+      dispatchRecord({ time: t + 2, name: 'read', text: 'Error: subcall marked', diagnostic: { category: 'usage', action: 'suggested' } }),
+    ]);
+    const stats = scan(dir, { assistHours: 1 });
+    assert.equal(stats.scan.result.failures, 1);
+    assert.equal(stats.scan.result.marked, 0);
+    assert.equal(stats.assist.result.marked, 0);
+    assert.equal(stats.scan.subcall.failures, 1);
+    assert.equal(stats.scan.subcall.marked, 1);
+    assert.equal(stats.assist.subcall.marked, 1);
+    const report = formatReport(stats);
+    assert.match(report, /root result failure markers: 0\/1 failure\(s\)/);
+    assert.match(report, /subcall log-only failure markers: 1\/1 failure\(s\)/);
+    assert.doesNotMatch(report, /failures carrying a structured diagnostic marker/);
+    assert.doesNotMatch(report, /assisted/);
+    assert.ok(!report.includes('%'));
+  }));
+});
+
+describe('historical same-protocol root markers and marker position', () => {
+  it('reads same-protocol root markers only from the final standalone block and counts them as root feedback', () => withTemp(dir => {
+    const t = NOW - 13 * MINUTE;
+    const at = step => t + step * 1000;
+    const rawMarker = diag('usage', 'suggested', 'RAW-BODY-MARKER');
+    writeLog(join(dir, 'sessions'), 'p', 's', [
+      callRecord({ time: at(1), callId: 'v3', name: 'read' }),
+      v3ResultRecord({ time: at(2), callId: 'v3', text: 'Error: historical root v3', diagnostic: { category: 'arguments', action: 'suggested' } }),
+      callRecord({ time: at(3), callId: 'v4-final', name: 'edit' }),
+      resultRecord({ time: at(4), callId: 'v4-final', text: 'Error: current root v4', diagnostic: { category: 'syntax', action: 'candidate' } }),
+      callRecord({ time: at(5), callId: 'not-final', name: 'grep' }),
+      resultRecord({ time: at(6), callId: 'not-final', content: [diagnosticBlock({ category: 'path', action: 'suggested' }), { type: 'text', text: 'Error: marker not last' }] }),
+      callRecord({ time: at(7), callId: 'body-only', name: 'read' }),
+      resultRecord({ time: at(8), callId: 'body-only', text: 'Error: raw text\n\n' + rawMarker }),
+    ]);
+    const stats = scan(dir, { assistHours: 1 });
+    assert.equal(stats.scan.result.failures, 4);
+    assert.equal(stats.scan.result.marked, 2);
+    assert.equal(stats.scan.result.unmarked, 2);
+    assert.equal(stats.assist.result.marked, 2);
+    assert.deepEqual(Object.fromEntries(stats.scan.result.groups.map(group => [group.key, group.count])), {
+      'marker:arguments/suggested': 1,
+      'marker:syntax/candidate': 1,
+      unknown: 2,
+    });
+    const report = formatReport(stats);
+    assert.match(report, /root result failure markers: 2\/4 failure\(s\)/);
+    assert.match(report, /subcall log-only failure markers: 0\/0 failure\(s\)/);
+    assert.ok(!report.includes('RAW-BODY-MARKER'));
+    assert.doesNotMatch(report, /failures carrying a structured diagnostic marker/);
+  }));
+});
+
+describe('time-adjacent observations exclude run_code', () => {
+  it('does not turn a later successful run_code call, possibly an unrelated program, into a recovery or benefit', () => withTemp(dir => {
+    const t = NOW - 7 * MINUTE;
+    const at = step => t + step * 1000;
+    writeLog(join(dir, 'sessions'), 'p', 's', [
+      callRecord({ time: at(1), callId: 'program-1', name: 'run_code', arguments: JSON.stringify({ code: 'throw new Error("first")' }) }),
+      resultRecord({ time: at(2), callId: 'program-1', text: 'Error: code run failed', code: 'CODE_RUN_FAILED' }),
+      callRecord({ time: at(3), callId: 'program-2', name: 'run_code', arguments: JSON.stringify({ code: 'return 1' }) }),
+      resultRecord({ time: at(4), callId: 'program-2', isError: false, text: '1' }),
+      callRecord({ time: at(5), callId: 'read-1', name: 'read' }),
+      resultRecord({ time: at(6), callId: 'read-1', text: 'Error: read failed' }),
+      callRecord({ time: at(7), callId: 'read-2', name: 'read' }),
+      resultRecord({ time: at(8), callId: 'read-2', isError: false, text: 'ok' }),
+      callRecord({ time: at(9), callId: 'program-3', name: 'run_code' }),
+      resultRecord({ time: at(10), callId: 'program-3', text: 'Error: code run failed', code: 'CODE_RUN_FAILED' }),
+    ]);
+    const stats = scan(dir, { assistHours: 1 });
+    assert.equal(stats.scan.result.failures, 3);
+    assert.equal(stats.scan.result.knownToolFailures, 3);
+    assert.equal(stats.scan.result.unknownToolFailures, 0);
+    assert.equal(stats.scan.result.proxyEligibleFailures, 1);
+    assert.deepEqual(stats.scan.result.proxy, { nextSucceeded: 1, nextFailed: 0, noNext: 0 });
+    assert.deepEqual(stats.scan.result.tools.find(tool => tool.name === 'run_code'), {
+      name: 'run_code', failures: 2, nextSucceeded: 0, nextFailed: 0, noNext: 0, proxyEligible: false,
+    });
+    assert.equal(stats.scan.result.tools.find(tool => tool.name === 'read').proxyEligible, true);
+    assert.equal(stats.assist.result.failures, 3);
+    assert.equal(stats.assist.result.proxyEligibleFailures, 1);
+    assert.deepEqual(stats.assist.result.proxy, { nextSucceeded: 1, nextFailed: 0, noNext: 0 });
+    const report = formatReport(stats, { verbose: true });
+    assert.match(report, /time-adjacent later same-tool completion \(observation only; not recovery, repair, or benefit; run_code excluded\): 1\/1 eligible known-tool failure\(s\); next completion succeeded 1, next completion failed 0, no later eligible call 0, unknown tool 0, run_code failure\(s\) excluded 2/);
+    assert.match(report, /run_code  failures=2 nextSucceeded=0 nextFailed=0 noNext=0 \(excluded from adjacency pairing\)/);
+    assert.match(report, /time-adjacent observation: .*not a recovery, repair, saving, help rate, or causal evidence.*run_code is excluded because a later successful run_code call may run an unrelated program/);
+    assert.ok(!report.includes('next same-tool call succeeded'));
   }));
 });
 
@@ -872,6 +1011,11 @@ describe('CLI', () => {
     assert.equal(flags.status, 0, flags.stderr);
     assert.match(flags.stdout, /window: last 7 day\(s\)/);
     assert.match(flags.stdout, /assist window: last 24h/);
+    assert.match(flags.stdout, /root result failure markers: 1\/1 failure\(s\)/);
+    assert.match(flags.stdout, /subcall log-only failure markers: 0\/1 failure\(s\)/);
+    assert.doesNotMatch(flags.stdout, /failures carrying a structured diagnostic marker/);
+    assert.doesNotMatch(flags.stdout, /assistance denominator/);
+    assert.ok(!flags.stdout.includes('%'));
     assert.match(flags.stdout, /tool detail \(result\):/);
     assert.match(flags.stdout, /baseline: tools\/ptc-error-baseline\.json is not read or written/);
     assert.ok(!flags.stdout.includes('CLI-SECRET'));

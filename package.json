@@ -1,7 +1,7 @@
 {
   "name": "dsh-ptc-optimizer",
-  "version": "0.20.0",
-  "description": "Diagnoses failing PTC tool calls and programs with compact marked advice; leaves the call, its arguments, and its permissions unchanged.",
+  "version": "0.21.0",
+  "description": "Diagnoses failing PTC tool calls and programs with compact marked advice. By default it pauses eligible run_code execution budgets during the actual ask_user_question tool dispatch, including its argument-validation phase, until that call settles; a request rejected in validation releases the pause immediately. Queueing and ordinary execution still count, and external cancellation during that dispatch still takes effect immediately. Legacy runtime compatibility stays opt-in; the plugin never changes arguments or permissions.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
