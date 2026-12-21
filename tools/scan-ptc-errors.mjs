@@ -1,441 +1,634 @@
 #!/usr/bin/env node
 /**
- * Scan every recorded session for PTC tool failures, diff them against
- * `tools/ptc-error-baseline.json`, and print only what is new or still open.
+ * Read-only scan of local DSH session logs for tool failures.
  *
- * The point is incrementality: a signature that was analysed once stays in the baseline
- * with the status that analysis gave it, so a later run reports only fresh failures.
+ * Failures are grouped into low-cardinality buckets: a structured diagnostic marker,
+ * a host error code, or one unknown bucket. Root results and PTC subcalls are kept
+ * apart, events are filtered by the window of their own `time`, and the scanner never
+ * prints raw failure text, arguments, or session names. It writes no files and leaves
+ * the legacy tools/ptc-error-baseline.json untouched (it is neither read nor written).
+ * Markers count only when the plugin appended them as the final standalone text block;
+ * marker-looking text inside raw tool output or a nested forwarded error is ignored.
+ * Historical v3 wrapped tool results are read alongside v4 first-class messages, and
+ * malformed or unknown result rows are skipped rather than guessed as successes.
  *
  * Usage:
- *   node tools/scan-ptc-errors.mjs             # new and still-open signatures
- *   node tools/scan-ptc-errors.mjs --since 7   # only sessions modified in the last week
- *   node tools/scan-ptc-errors.mjs --verbose   # also print handled/ignored counts
- *   node tools/scan-ptc-errors.mjs --init      # rewrite the baseline without printing
+ *   node tools/scan-ptc-errors.mjs             # all recorded events
+ *   node tools/scan-ptc-errors.mjs --since 7   # events within the last 7 days
+ *   node tools/scan-ptc-errors.mjs --assist 24 # marker coverage over the last 24 hours
+ *   node tools/scan-ptc-errors.mjs --verbose   # tool-level detail and skipped counters
+ *   node tools/scan-ptc-errors.mjs --init      # print migration guidance only; never writes
  */
 
-import { existsSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
+import { parseDiagnosticBlock } from '../lib/diagnostics.js';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const BASELINE = join(HERE, 'ptc-error-baseline.json');
-// DSH resolves its home as configured path → $DSH_HOME → ~/.dsh; scanning the wrong tree
-// would report "nothing new" for a machine that records somewhere else.
-const SESSIONS = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'sessions');
+const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
 
-/** Days without a new occurrence after which an open signature counts as dormant. */
-const DORMANT_DAYS = Number(process.env.PTC_DORMANT_DAYS ?? 14);
+/** Bound on distinct aggregate groups per source, so arbitrary host codes cannot grow memory. */
+const MAX_GROUPS = 48;
+/** Bound on tracked tool names per source for the next-call proxy. */
+const MAX_TOOLS = 64;
+/** Bound on in-flight callId to tool mappings kept while streaming one log. */
+const MAX_CALLS = 1024;
 
-/** Failures this plugin already repairs or explains, with the mechanism that covers them. */
-const HANDLED = [
-  [/code run failed \(syntax error\)/, 'syntax pre-flight repairs it, names the line (a line whose `"` do not pair up, when the stripper gives no position), or rejects a module with its own reason'],
-  [/code run failed \(exception\): .*'<lexing error>'/, 'the syntax pre-flight rejects this shape with a located message; this `(exception)` form predates the check reaching that transport — the recorded program fails `syntaxProblem` today'],
-  [/invalid arguments: limit must be less than or equal to|must be an integer from/, 'a learned cap clamps the value'],
-  [/queries must contain at most (?:\d+|<n>) quer(?:y|ies)/, 'the result explains that the query list exceeds the configured per-call cap and must be split into smaller calls'],
-  [/cannot read .*not found/, 'read path repair or the directory listing, for a relative path too'],
-  [/not a regular file/, 'the result names the directory and lists its entries when the read path is a directory; the read is not turned into a listing'],
-  [/old_string was not found/, 'the anchor is repaired when provable; otherwise the result names the line where the anchor and the file diverge'],
-  [/missing required property "?description/, 'description derived from the command'],
-  // Historical signatures omit _team; the tool and its validation class must agree.
-  [/Error executing tool (memory_write(?:_team)?): \d+ validation error for \1Arguments\b/, 'the plugin moves a supplied `text` to the required `content` field when the schema declares `content` but not `text`; a rejection that still reaches the result explains the field name'],
-  [/offset .*out of range/, 'the window is moved back onto the file'],
-  [/parent traversal crosses a missing directory/, 'path arguments are normalised before dispatch'],
-  [/must be a number/, 'a null optional property is omitted'],
-  [/Unterminated string in JSON|Expected double-quoted property name in JSON/, 'the result explains that read caps each line and each call, so JSON assembled from its lines can be cut short'],
-  [/Unexpected token '<'|Unexpected token < in JSON at position/, 'the result explains that JSON.parse received markup; a web_fetch result exposes statusCode and body.kind'],
-  [/Unexpected token '\uFFFD'|Unexpected token \uFFFD in JSON/, 'the result explains that JSON.parse received truncated or non-UTF-8 text; command output keeps only a tail, so the file itself must be read'],
-  [/Invalid regular expression: .*\(\?[a-z-]+[):].*Invalid group/, 'the result explains that JavaScript regex syntax has no inline flags; flags belong on the regex literal or RegExp argument'],
-  [/Cannot read properties of undefined \(reading '(?:text|stdout|stderr)'\)/, 'the result explains that only a foreground call carries stdout'],
-  [/Cannot read properties of undefined \(reading 'map'\)/, 'when the value came from an MCP tool, the result explains that its payload is under `.structuredContent`; another undefined dereference is the program\'s own bug'],
-  [/cannot read ".*": (?:binary file|invalid UTF-8 text)/, 'the result says to use bash for binary content'],
-  [/Unexpected token .#.\. Expected/, 'a shell `${var#…}` inside a template literal is escaped'],
-  [/IO error for operation on/, 'search path moved to the closest existing directory'],
-  [/binding arguments must be lossless JSON/, 'the prelude fills the omitted first argument'],
-  [/sandbox escalation|invalid justification/, 'the escalation pair is stripped'],
-  [/release the retained environment before changing its sandbox policy/, 'the stale environment is released and the run retried once'],
-  [/code run failed \(abort\): The workspace root changed to/, 'the host stops a program whose working directory moved; the move\'s own result carries the note that says the retained environment retired with it'],
-  [/grep pattern rejected by ripgrep/, 'no rewrite, but the result explains the Rust regex construct that was rejected'],
-  [/code run failed \(exception\): TypeError: "/, 'the result explains the string used as a tag when two template (or string and template) literals are adjacent; the error itself quotes the value in every other case'],
-  [/the literal "\\n" is not allowed in a regex/, 'the result explains that the grep tool exposes no multiline mode, so a \\n pattern cannot match across lines; the pattern is not rewritten'],
-  [/spawn bash ENOENT/, 'the result names the missing local workdir plus the nearest existing directory and its entries; the command is not rerun in another directory'],
-  [/Patch rejected before any change/, 'a hunk whose old side does not match carries a note that the quoted text is only its first old line and how the patch markers map to the file; the patch itself is not rewritten'],
-  [/invalid arguments: "arguments" must be an object/, 'the no-argument prelude maps positional arguments onto the declared properties'],
-  [/SyntaxError: 'import' and 'export' may appear only with 'sourceType: module'/, 'a static module statement is rejected before the run, and a failure that still reaches the runtime carries the note that says how to write it'],
-  [/unknown job [\w.:-]+/, 'job ids belong to one session; the result points at job_list for the live ones'],
-  [/tools\.[A-Za-z_$][\w$]* is not a function/, 'a retained environment keeps its scope, so an earlier `const tools` shadows the tool object; the result explains it'],
-];
+const OTHER = 'other';
+const UNKNOWN = 'unknown';
+/** Identifier-like tool names only: no path separators, leading dots/dashes, or parent segments. */
+const SAFE_TOOL = /^[A-Za-z_][A-Za-z0-9_.-]{0,47}$/;
+const SAFE_CODE = /^[A-Z][A-Z0-9_]{0,47}$/;
+/** Canonical generation log names used by DSH: session.jsonl or session.vN.jsonl, optionally .zstd. */
+const CANONICAL_LOG = /^session(?:\.v([1-9]\d*))?\.jsonl(\.zstd)?$/;
+const TOOL_TYPE = /"type":\s*"tool\//;
 
-/** Failures no plugin can repair honestly, with the reason to leave them alone. */
-const IGNORED = [
-  [/cannot modify .*has not been read/, 'needs a read first; a plugin must not forge that observation'],
-  [/cannot (?:edit|write) .*file changed since it was read/, 'the file moved under the caller; re-reading is the caller decision'],
-  [/tool call timed out after/, 'a retry could repeat side effects'],
-  [/tool call aborted/, 'the caller cancelled; a retry would run the side effect again'],
-  [/resolve aborted/, 'the call was stopped before it could run, usually because another call in the same `Promise.all` failed; the root result is the actionable failure and explains the batch abort'],
-  [/unknown tool/i, 'an unknown name never reaches pre-execute'],
-  [/skill "[^"]+" is (?:unknown or no longer available|not available for model invocation)/, 'the skill is missing, renamed, or not invocable in this session; no call shape changes the catalog'],
-  [/old_string matched \d+ times/, 'the anchor is real but not unique; the result explains how to make it unique, and no rewrite can pick the occurrence'],
-  [/old_string and new_string must differ/, 'a no-op edit is the caller mistake'],
-  [/old_string must be a non-empty string/, 'an empty anchor cannot be repaired without inventing which text was meant'],
-  [/DeepSeek (?:API|web) (?:error|request failed)/, 'the model or network transport failed upstream; no call shape can be repaired'],
-  [/GitHub API error/, 'the GitHub API refused the request upstream (authentication, rate limit, or access policy); no argument rewrite changes it'],
-  [/the user cancelled/, 'the user answered the prompt by cancelling; that is the outcome, not a defect'],
-  [/wait aborted/, 'the wait was cancelled; retrying would block again'],
-  [/active (?:teammate|subagent) "[^"]*" not found/, 'the peer is gone; the caller has to pick a live one'],
-  [/(?:subagent|teammate) "[^"]+" is unavailable/, 'the peer is gone; the caller has to pick a live one'],
-  [/agent name "/, 'the name is the caller\'s choice: the message already names the accepted alphabet, the live agents, or the collision, and renaming silently would address a different agent'],
-  [/child LLM route .* is not allowed by the current subagent model selection setting/, 'a settings decision, not a call shape'],
-  [/workflow script does not parse/, 'a workflow owns its script format; nothing here repairs it'],
-  [/workflow run failed/, 'the workflow runtime reports its own failure; no call shape to repair'],
-  [/Subagents cannot (?:open|read)(?: the user's)? terminals/, 'a deliberate capability boundary; the message names the alternative'],
-  [/The tool call was interrupted after it was recorded/, 'the host lost the result; only the caller can decide whether to repeat it'],
-  [/session history storage is unavailable/, 'storage is down, not the call'],
-  [/no user-questions answerer accepted the request/, 'no UI accepted the prompt; nothing in the call can change that'],
-  [/this goal operation requires a direct human turn/, 'the goal phases are the host state machine; a program cannot prove it'],
-  [/\[object Object\]/, 'a tool threw a non-Error; not reachable from this plugin'],
-  [/missing required property|is not a declared property/, 'a required value cannot be invented'],
-  [/cannot start "[\w]+": spawn ENOTDIR/, 'the command named a path that is not executable; only the caller knows the intended one'],
-  [/must be a string without null bytes/, 'the command string carried a null byte; no repair invents the text that was meant'],
-  [/Invalid patch at line/, 'the patch text is malformed; the tool already reports the line and the parser rule that failed'],
-  [/ReferenceError: \w+ is not defined/, 'no rewrite: the message alone does not say whether the name came from a `${…}` substitution. When it did, and the program never declares it, the result already explains the escape; otherwise it is the caller mistake'],
-  [/Assignment to constant variable/, 'the program reassigned its own `const` binding; no tool call shape is involved'],
-  [/Cannot access '[^']+' before initialization/, 'the program read its own binding before the declaration ran; no tool call shape is involved'],
-  [/runtime\.resolve is not a function/, 'a provider that lost `resolve` breaks the runtime contract itself, since the host resolves every program through it; no call shape causes it, and the plugin refuses to wrap a missing method'],
-  [/cannot get required service "[\w-]+" in inactive context/, 'a service lookup after its context went inactive; only the caller can wait for a live context'],
-  [/PTC tool registry disposed/, 'the host disposed the PTC tool registry during the call (reload, teardown, or cancellation); no call shape can reach a registry that is gone'],
-  [/goal "[^"]*" is already active and armed/, 'the message already says to complete or pause the goal first; nothing in the call can be repaired'],
-  [/trellis_wait can only wait for a direct continuable subagent/, 'the id names something this session cannot wait on; the caller has to pick a direct child'],
-  [/subagent limit reached \(active child limit: \d+\)/, 'a capacity limit, not a call shape; the message says to wait for a child to finish'],
-  [/mcp-client\([^)]*\): server is disconnected/, 'the MCP server has to come back; no rewrite of the call changes that'],
-  [/MCP tool "[^"]+" failed: TypeError: fetch failed/, 'the MCP transport failed (the connection closed); the server has to recover, not the call arguments'],
-  [/Error executing tool [\w$]+$/, 'the MCP server failed the call without detail; PTC cannot infer the server-side state behind it'],
-  [/invalidate_memory: Hindsight/, 'the memory server rejected this invalidation by its own curation rules (observations are not world/experience facts); no argument rewrite changes it'],
-  [/不在已登记的项目里/, 'project is the memory server\'s closed set; the message already lists the valid registrations, so the caller has to pick one (list_projects returns them), not a call shape a plugin can rewrite'],
-  [/Invalid package /, 'an install spec the launcher rejects; the caller has to name a real package'],
-  [/the \.\w+ extension (?:declares|does not declare)/, 'the bytes and the extension disagree; the tool already names the fix (rename to the real format), and no rewrite can change the bytes'],
-  [/fs-quality-fetch: could not fetch/, 'a network fetch that failed upstream; the tool and the URL decide, not a rewrite of the call'],
-  [/code run failed \(timeout\)/, 'no repair: either the program needs no deadline and the match missed, or it really ran that long'],
-  [/code run failed \(abort\): execution canceled/, 'the host canceled the executing program; retrying repeats the work, and the caller owns that decision'],
-  [/execution timed out during execution \(\d+ms\)/, 'the call ran past its execution deadline; only less work or a higher limit changes that, and retrying repeats the wait'],
-  [/complete and blocked require a direct human turn/, 'the goal phase is the caller state; a program cannot prove it'],
-  [/run_code settled/, 'the program ended before the nested call settled, so nothing can receive its result'],
-  [/task mutation requires its owner or Team Lead/, 'the caller is not the task owner or Team Lead; no argument rewrite changes who is acting'],
-  [/team task "[^"]+" is (?:in_progress; claim requires pending|blocked|not ready to claim)/, 'the task state refuses the update; the caller has to re-read the task and choose an action its current state allows'],
-  [/stale team task "[^"]+" revision \d+; current revision is \d+/, 'the task revision moved; the message names the current one, and only the caller can re-read it and choose an action for the stored state'],
-  [/was aborted before completion/, 'the search hit its cooperative timeout or the caller cancelled the program; narrowing the scope is the caller decision and retrying repeats the cost'],
-  [/markers not found/, 'the program threw its own helper error; the message carries its indexOf results (-1 when a marker is absent), so the caller has to pick markers that exist in the text it read'],
-  [/rpc-wire-naming pattern/, 'the program threw its own helper error because the line it searched for was absent; no PTC call shape changes the document it read'],
-  [/FFFD in [\w-]+/, 'the program threw its own content check after finding a U+FFFD replacement character; the error names the record and only the source text can change the outcome'],
-  [/is format version \d+; this store reads version \d+/, 'the codegraph store on disk was written by a different version than the plugin reads; no PTC call shape changes another tool\'s index, and re-calling repeats the same refusal'],
-];
+export const USAGE = [
+  'Usage: node tools/scan-ptc-errors.mjs [--since <days>] [--assist [hours]] [--verbose]',
+  '',
+  'Read-only scan of local DSH session logs. Groups tool failures into structured',
+  'diagnostic markers, host error codes, or one unknown bucket. No files are written.',
+  '',
+  'Options:',
+  '  --since <days>     count only events whose time is within the last <days> days',
+  '                     (default: all recorded events up to now)',
+  '  --assist [hours]   also report failures in the last <hours> hours (default 24) and',
+  '                     how many carry a structured diagnostic marker',
+  '  --verbose          include tool-level proxy detail and skipped-record counters',
+  '  --init             removed: print migration guidance, do not scan or write',
+  '  --help             print this help',
+].join('\n');
 
-/** @param {string} text @returns {string} a stable signature for one failure message. */
-/**
- * The line that identifies a failure.
- *
- * Node prints a syntax error from a file as `path:line`, then the source frame, then the
- * cause. Taking the first line there collapses every such failure into one useless
- * `path:line` signature, so the cause line is used instead.
- * @param {string} text - the failure message.
- * @returns {string}
- */
-export function representativeLine(text) {
-  const lines = String(text).split('\n').filter(line => line.trim() !== '');
-  if (lines.length === 0) return '';
-  // The frame may arrive behind the transport's own prefix: `code run failed (exception): path:1`.
-  const frame = /^(?:[^:]*:\s*)*\S+\.(?:js|ts|mjs|cjs):\d+$/;
-  if (!frame.test(lines[0].trim())) return lines[0];
-  // From the second line: the first one is the frame, and it may itself start with `Error:`.
-  const cause = lines.slice(1).find(line => /^\s*[A-Za-z]*Error\b/.test(line));
-  return cause === undefined ? lines[0] : cause.trim();
-}
-
-export function signature(text) {
-  let value = representativeLine(text);
-  value = value.replace(/\/(?:[\w.@-]+\/)+[\w.@-]*/g, '<path>');
-  // Short quoted names stay: they are what tells one schema complaint from another.
-  value = value.replace(/"([^"]{41,})"/g, '"…"');
-  // A JSON.parse failure quotes the start of the body; the HTML error text differs per
-  // server while the mistake (parsing markup as JSON) is the same.
-  value = value.replace(/(Unexpected token '<'), .*$/, '$1');
-  // When the invalid token itself is the replacement character, the cut bytes or binary
-  // data differ while the mistake (parsing truncated or non-UTF-8 text) is the same.
-  value = value.replace(/(Unexpected token '\uFFFD'), .*$/, '$1');
-  // A string used as a tag is quoted whole by TypeError, and a template literal spans
-  // lines: the first line then carries an opening quote with no close. That text is
-  // program data, not a signature, so collapse it and let every such program share one.
-  value = value.replace(/(TypeError: ")[^"]*$/, '$1…');
-  value = value.replace(/'([^']{41,})'/g, "'…'");
-  // The memory server's project refusal repeats the same fixed text for every guessed name;
-  // the name is what the caller chose, not what distinguishes one refusal from another.
-  value = value.replace(/(Error executing tool [\w$]+: project )"[^"]*"( 不在已登记的项目里).*$/u, '$1<project>$2');
-  value = value.replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<id>');
-  value = value.replace(/\b\d{3,}\b/g, '<n>');
-  value = value.replace(/\s+/g, ' ').trim();
-  return value.slice(0, 160);
-}
-
-/** @param {string} key @returns {'handled' | 'ignore' | 'open'} */
-export function classify(key) {
-  for (const [pattern, note] of HANDLED) if (pattern.test(key)) return { status: 'handled', note };
-  for (const [pattern, note] of IGNORED) if (pattern.test(key)) return { status: 'ignore', note };
-  return { status: 'open', note: 'not analysed yet' };
-}
+/** A command-line argument error; the CLI prints the message and usage and exits 2. */
+export class UsageError extends Error {}
 
 /**
- * Text the plugin adds. A result carrying one of these was answered, not merely reported.
- *
- * This is a proxy, and a conservative one: a repair that works leaves no failure at all, so it
- * never shows up here. What the number does say is how often a failure the baseline calls
- * "handled" came back with something the model can act on.
+ * Parse command-line options. Accepts the historical --since/--assist/--verbose flags.
+ * @param {string[]} argv - arguments after the script name.
+ * @returns {{ verbose: boolean, sinceDays: number | undefined, assistHours: number | undefined, init: boolean, help: boolean }}
  */
-const ASSIST_MARKERS = [
-  /line \d+, column \d+/, /The nearest existing directory is/, /The anchor is not in the file as written/,
-  /an odd number, so one string on it is left open/,
-  /That is Rust regex syntax/, /This tool rejects /, /were mapped onto the declared properties/,
-  /The arguments were corrected before the call/, /is read as a JavaScript expression/, /is a bash variable/,
-  /is not a job this session knows/, /carries `stdout` and `stderr` only/, /rejects as soon as one of its calls fails/,
-  /Your program text was changed only by/, /evaluated as a script, so a static import/,
-  /keeps its scope between programs/, /the read was pointed at/, /the search was run over/,
-  /asked for `sandbox_permissions` with a blank/, /sandbox mode that does not widen/,
-  /The sandbox policy changed since the retained environment/,
-  /`JSON\.parse` received HTML/,
-  /`JSON\.parse` received a `read` result/, /no inline flags/,
-  /replacement character \(U\+FFFD\)/,
-  /limited to \d+ per call/, /requires its value in `content`/,
-];
-
-/**
- * Whether a failure result carries text this plugin added.
- * @param {string} text - the result's text blocks.
- * @returns {boolean}
- */
-export function assisted(text) {
-  return ASSIST_MARKERS.some(pattern => pattern.test(String(text)));
+export function parseArgs(argv) {
+  const options = { verbose: false, sinceDays: undefined, assistHours: undefined, init: false, help: false };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === '--verbose') options.verbose = true;
+    else if (arg === '--init') options.init = true;
+    else if (arg === '--help' || arg === '-h') options.help = true;
+    else if (arg === '--since') {
+      const raw = argv[index + 1];
+      const days = Number(raw);
+      if (raw === undefined || !Number.isFinite(days) || days < 0) {
+        throw new UsageError('--since needs a number of days, for example: --since 7');
+      }
+      options.sinceDays = days;
+      index += 1;
+    } else if (arg === '--assist') {
+      const raw = argv[index + 1];
+      if (raw === undefined) {
+        options.assistHours = 24;
+      } else {
+        const hours = Number(raw);
+        if (!Number.isFinite(hours) || hours <= 0) {
+          throw new UsageError('--assist needs a number of hours, for example: --assist 24');
+        }
+        options.assistHours = hours;
+        index += 1;
+      }
+    } else {
+      throw new UsageError('unknown option; see --help');
+    }
+  }
+  return options;
 }
 
-/** @param {number} days @returns {number} a cutoff timestamp. */
-function cutoffFor(days) {
-  return days === undefined ? 0 : Date.now() - days * 24 * 60 * 60 * 1000;
+/** @param {NodeJS.ProcessEnv} env @returns {string} the sessions directory under DSH_HOME or ~/.dsh. */
+export function defaultSessionsDir(env = process.env) {
+  return join(env.DSH_HOME || join(homedir(), '.dsh'), 'sessions');
 }
 
-/** Collect one signature per failure occurrence across the recorded sessions. */
-function collect(cutoff) {
-  const found = new Map();
-  const bump = (kind, text, sample) => {
-    const key = kind + ' | ' + signature(text);
-    const entry = found.get(key) ?? { kind, key, count: 0, samples: [] };
-    entry.count += 1;
-    if (entry.samples.length < 2 && sample !== undefined) entry.samples.push(String(sample).slice(0, 320));
-    found.set(key, entry);
+/** @param {unknown} value @returns {value is Record<string, unknown>} */
+function isRecord(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** @param {unknown} value @returns {string | undefined} a bounded, safe tool name. */
+function safeToolName(value) {
+  return typeof value === 'string' && SAFE_TOOL.test(value) && !value.includes('..') ? value : undefined;
+}
+
+/** @param {unknown} info @returns {string | undefined} a bounded host error code. */
+function hostErrorCode(info) {
+  if (!isRecord(info)) return undefined;
+  const code = info.code;
+  return typeof code === 'string' && SAFE_CODE.test(code) ? code : undefined;
+}
+
+/** @param {unknown} content @returns {string} the text blocks of a result, joined by newlines. */
+function textOf(content) {
+  if (!Array.isArray(content)) return '';
+  let text = '';
+  for (const block of content) {
+    if (isRecord(block) && block.type === 'text' && typeof block.text === 'string') {
+      text += (text === '' ? '' : '\n') + block.text;
+    }
+  }
+  return text;
+}
+
+/** Accumulator for one source (result or subcall) in one time window. */
+function createSourceState() {
+  return { failures: 0, marked: 0, recoveries: 0, groups: new Map(), groupOverflow: 0, tools: new Map(), toolOverflow: 0, unknownTool: 0 };
+}
+
+function createWindowState() {
+  return { result: createSourceState(), subcall: createSourceState() };
+}
+
+/** Add one failure to a group, folding new keys beyond the cap into the `other` bucket. */
+function addGroup(state, key) {
+  const current = state.groups.get(key);
+  if (current !== undefined) { state.groups.set(key, current + 1); return; }
+  if (state.groups.size >= MAX_GROUPS) {
+    state.groupOverflow += 1;
+    state.groups.set(OTHER, (state.groups.get(OTHER) ?? 0) + 1);
+    return;
+  }
+  if (!state.groups.has(OTHER) && state.groups.size >= MAX_GROUPS - 1) {
+    // Keep one slot for the overflow bucket so distinct keys never exceed the bound.
+    state.groupOverflow += 1;
+    state.groups.set(OTHER, 1);
+    return;
+  }
+  state.groups.set(key, 1);
+}
+
+function addFailure(state, marker, code, tool) {
+  state.failures += 1;
+  // Count valid markers independently of group folding so the assist ratio stays accurate.
+  if (marker !== undefined) state.marked += 1;
+  const key = marker !== undefined
+    ? 'marker:' + marker.category + '/' + marker.action
+    : code !== undefined ? 'code:' + code : UNKNOWN;
+  addGroup(state, key);
+  if (tool === undefined) { state.unknownTool += 1; return; }
+  let entry = state.tools.get(tool);
+  if (entry === undefined) {
+    if (state.tools.size >= MAX_TOOLS) {
+      state.toolOverflow += 1;
+      state.unknownTool += 1;
+      return;
+    }
+    entry = { failures: 0, nextSucceeded: 0, nextFailed: 0, pending: false };
+    state.tools.set(tool, entry);
+  }
+  entry.failures += 1;
+  // Only the immediately following completion of the same tool decides this failure's proxy.
+  if (entry.pending) entry.nextFailed += 1;
+  entry.pending = true;
+}
+
+function addSuccess(state, tool) {
+  if (tool === undefined) return;
+  const entry = state.tools.get(tool);
+  if (entry !== undefined && entry.pending) {
+    entry.nextSucceeded += 1;
+    entry.pending = false;
+  }
+}
+
+function finalizeSource(state) {
+  const groups = [...state.groups.entries()]
+    // The unknown bucket and the overflow `other` bucket merge unrelated failures, so
+    // only known groups can report same-group repeats.
+    .map(([key, count]) => ({
+      key,
+      count,
+      repeats: key === UNKNOWN || key === OTHER ? 0 : count - 1,
+    }))
+    .sort((left, right) => right.count - left.count || (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
+  const tools = [...state.tools.entries()]
+    .map(([name, entry]) => ({
+      name,
+      failures: entry.failures,
+      nextSucceeded: entry.nextSucceeded,
+      nextFailed: entry.nextFailed,
+      noNext: entry.failures - entry.nextSucceeded - entry.nextFailed,
+    }))
+    .sort((left, right) => right.failures - left.failures || (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+  const marked = state.marked;
+  const knownToolFailures = tools.reduce((sum, tool) => sum + tool.failures, 0);
+  const nextSucceeded = tools.reduce((sum, tool) => sum + tool.nextSucceeded, 0);
+  const nextFailed = tools.reduce((sum, tool) => sum + tool.nextFailed, 0);
+  const noNext = tools.reduce((sum, tool) => sum + tool.noNext, 0);
+  const repeats = groups.reduce((sum, group) => sum + group.repeats, 0);
+  return {
+    failures: state.failures,
+    distinctGroups: state.groups.size,
+    repeats,
+    marked,
+    unmarked: state.failures - marked,
+    recoveries: state.recoveries,
+    groups,
+    groupOverflow: state.groupOverflow,
+    tools,
+    knownToolFailures,
+    unknownToolFailures: state.unknownTool,
+    toolOverflow: state.toolOverflow,
+    proxy: { nextSucceeded, nextFailed, noNext },
   };
-  const textOf = message => (message?.content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n');
-  for (const project of readdirSync(SESSIONS)) {
-    const projectDir = join(SESSIONS, project);
-    if (!statSync(projectDir).isDirectory()) continue;
-    for (const session of readdirSync(projectDir)) {
-      const sessionDir = join(projectDir, session);
-      let entries;
-      try { entries = readdirSync(sessionDir).filter(name => name.includes('.jsonl')); } catch { continue; }
-      for (const name of entries) {
-        const file = join(sessionDir, name);
-        if (statSync(file).mtimeMs < cutoff) continue;
-        let text;
-        try {
-          const raw = readFileSync(file);
-          text = name.endsWith('.zstd') ? zstdDecompressSync(raw).toString('utf8') : raw.toString('utf8');
-        } catch { continue; }
-        for (const line of text.split('\n')) {
-          if (!/"type":\s*"tool\//.test(line)) continue;
-          let record;
-          try { record = JSON.parse(line); } catch { continue; }
-          if (record.type === 'tool/result') {
-            const message = textOf(record.data?.message);
-            if (record.data?.message?.isError === true || message.startsWith('Error: code run failed')) {
-              bump('result', message, message);
-            }
-          } else if (record.type === 'tool/ptc-dispatch' && record.data?.isError === true) {
-            const message = textOf({ content: record.data.content });
-            bump('subcall', message === '' ? '(quiet failure)' : message,
-              JSON.stringify({ name: record.data.name, arguments: record.data.arguments }));
-          }
-        }
-      }
-    }
-  }
-  return found;
 }
 
 /**
- * Measure how often a failure the baseline calls handled carried a note.
- *
- * A signature being handled does not mean the failure disappeared: a rejection with a located
- * line, a directory listing, or an anchor report all end in the same error the model already
- * saw. This pass counts what actually arrived, which is the only number that says whether the
- * handling reaches the model.
- * @param {number} hours - the window.
- * @param {Record<string, { status?: string }>} signatures - the baseline's signatures.
+ * Select the one log file to scan for a session directory: the numerically highest
+ * canonical generation (v0 for session.jsonl), preferring plain over zstd on a tie.
+ * Noncanonical legacy names fall back to the most recently modified log-like file.
+ * @param {string} dir - the session directory.
+ * @param {import('node:fs').Dirent[]} entries - directory entries.
+ * @returns {string | undefined} the selected file name.
  */
-function reportAssist(hours, signatures) {
-  const since = Date.now() - hours * 3600 * 1000;
-  const stats = new Map();
-  for (const project of readdirSync(SESSIONS)) {
-    const projectDir = join(SESSIONS, project);
-    let isDirectory = true;
-    try { isDirectory = statSync(projectDir).isDirectory(); } catch { isDirectory = false; }
-    if (!isDirectory) continue;
-    for (const session of readdirSync(projectDir)) {
-      let names;
-      try { names = readdirSync(join(projectDir, session)).filter(name => name.includes('.jsonl')); } catch { continue; }
-      for (const name of names) {
-        const file = join(projectDir, session, name);
-        let modified = 0;
-        try { modified = statSync(file).mtimeMs; } catch { continue; }
-        if (modified < since) continue;
-        let text;
-        try {
-          const raw = readFileSync(file);
-          text = name.endsWith('.zstd') ? zstdDecompressSync(raw).toString('utf8') : raw.toString('utf8');
-        } catch { continue; }
-        for (const line of text.split('\n')) {
-          if (!/"type":\s*"tool\/result"/.test(line)) continue;
-          let record;
-          try { record = JSON.parse(line); } catch { continue; }
-          if ((record.time ?? 0) < since) continue;
-          const body = (record.data?.message?.content ?? [])
-            .filter(part => part?.type === 'text').map(part => part.text).join('\n');
-          const failed = record.data?.message?.isError === true || body.startsWith('Error: code run failed');
-          if (!failed) continue;
-          const key = 'result | ' + signature(body);
-          if ((signatures[key]?.status ?? 'open') === 'ignore') continue;
-          const entry = stats.get(key) ?? { total: 0, helped: 0 };
-          entry.total += 1;
-          if (assisted(body)) entry.helped += 1;
-          stats.set(key, entry);
-        }
-      }
+function selectLogFile(dir, entries) {
+  let best;
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.includes('.jsonl')) continue;
+    const match = CANONICAL_LOG.exec(entry.name);
+    if (match === null) continue;
+    const version = match[1] === undefined ? 0 : Number(match[1]);
+    const zstd = match[2] !== undefined;
+    if (best === undefined || version > best.version || (version === best.version && best.zstd && !zstd)) {
+      best = { name: entry.name, version, zstd };
     }
   }
-  const rows = [...stats.entries()].sort((left, right) => right[1].total - left[1].total);
-  const total = rows.reduce((sum, [, entry]) => sum + entry.total, 0);
-  const helped = rows.reduce((sum, [, entry]) => sum + entry.helped, 0);
-  if (total === 0) return;
-  console.log('');
-  console.log('assist over the last ' + hours + 'h: ' + helped + '/' + total + ' failures carried text this plugin added ('
-    + Math.round((helped / total) * 100) + '%)');
-  for (const [key, entry] of rows.slice(0, 8)) {
-    const percent = String(Math.round((entry.helped / entry.total) * 100)).padStart(4);
-    console.log('  ' + percent + '%  ' + String(entry.helped).padStart(3) + '/' + String(entry.total).padStart(3) + '  ' + key.slice(9, 100));
+  if (best !== undefined) return best.name;
+  let fallback;
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.includes('.jsonl') || entry.name.endsWith('.tmp')) continue;
+    let modified = 0;
+    try { modified = statSync(join(dir, entry.name)).mtimeMs; } catch { continue; }
+    if (fallback === undefined || modified > fallback.modified) fallback = { name: entry.name, modified };
   }
-  console.log('  (a repair that works leaves no failure at all, so it never appears here)');
-}
-// The rules are the part that needs tests, so the CLI only runs when this file is the
-// entry point; importing it yields the functions and touches nothing.
-if (!import.meta.main) {
-  // Imported for its exports: no scan, no baseline write.
-} else {
-const argv = process.argv.slice(2);
-const verbose = argv.includes('--verbose');
-const init = argv.includes('--init');
-const assistIndex = argv.indexOf('--assist');
-const assistHours = assistIndex >= 0 ? Number(argv[assistIndex + 1] ?? 24) : undefined;
-if (assistIndex >= 0 && !(Number.isFinite(assistHours) && assistHours > 0)) {
-  console.error('--assist needs a number of hours, for example: --assist 24');
-  process.exit(2);
-}
-const sinceIndex = argv.indexOf('--since');
-const since = sinceIndex >= 0 ? Number(argv[sinceIndex + 1]) : undefined;
-if (sinceIndex >= 0 && !(Number.isFinite(since) && since >= 0)) {
-  console.error('--since needs a number of days, for example: --since 7');
-  process.exit(2);
-}
-if (!existsSync(SESSIONS)) {
-  console.error('no session directory at ' + SESSIONS + '; set DSH_HOME if this install keeps its sessions elsewhere');
-  process.exit(2);
+  return fallback?.name;
 }
 
-let baseline = { version: 1, signatures: {} };
-if (!init) {
+/**
+ * Collect the non-empty call ids named by one result. Any disagreement between
+ * present ids is a conflict: return no usable id so the result stays unattributed
+ * rather than pairing with the wrong call.
+ * @param {unknown[]} values
+ * @returns {{ id: string | undefined, ids: string[], conflict: boolean }}
+ */
+function collectCallIdentity(values) {
+  const ids = new Set();
+  let conflict = false;
+  for (const value of values) {
+    if (typeof value !== 'string' || value.trim() === '') continue;
+    if (ids.size > 0 && !ids.has(value)) conflict = true;
+    ids.add(value);
+  }
+  const list = [...ids];
+  return { id: conflict || list.length !== 1 ? undefined : list[0], ids: list, conflict };
+}
+
+/**
+ * Identity fields of a first-class v4 or legacy direct result message.
+ * @param {Record<string, unknown>} message
+ */
+function resultCallIdentity(message) {
+  return collectCallIdentity([
+    message.toolCallId,
+    isRecord(message.source) && message.source.kind === 'tool' ? message.source.callId : undefined,
+    message.callId,
+  ]);
+}
+
+/**
+ * Read a released v3 tool result wrapper. This mirrors the host v3-to-v4 lifter:
+ * role `user`, a tool source whose callId matches the single `tool-result` wrapper,
+ * and the wrapper's own content array. Any malformed wrapper returns null so the
+ * record is counted as malformed instead of being guessed as a success.
+ * @param {Record<string, unknown>} message
+ * @returns {{ content: unknown, failed: boolean, identity: { id: string | undefined, ids: string[], conflict: boolean }, body: string } | null}
+ */
+function readV3Result(message) {
+  const source = message.source;
+  if (!isRecord(source) || source.kind !== 'tool') return null;
+  const callId = source.callId;
+  if (typeof callId !== 'string' || callId.trim() === '') return null;
+  const content = message.content;
+  if (!Array.isArray(content) || content.length !== 1) return null;
+  const wrapper = content[0];
+  if (!isRecord(wrapper) || wrapper.type !== 'tool-result') return null;
+  if (typeof wrapper.toolCallId !== 'string' || wrapper.toolCallId !== callId) return null;
+  if (!Array.isArray(wrapper.content)) return null;
+  if (wrapper.content.some(block => isRecord(block) && block.type === 'tool-result')) return null;
+  if (wrapper.isError !== undefined && typeof wrapper.isError !== 'boolean') return null;
+  const body = textOf(wrapper.content);
+  return {
+    content: wrapper.content,
+    failed: wrapper.isError === true
+      || (wrapper.isError === undefined && body.startsWith('Error: code run failed')),
+    identity: collectCallIdentity([wrapper.toolCallId, message.toolCallId, message.callId]),
+    body,
+  };
+}
+
+/**
+ * Read a first-class v4 tool-role message or a legacy direct result message. Unknown
+ * roles, non-boolean isError values, retired nested wrappers, and unclassifiable
+ * records return null (malformed) instead of being guessed as successes. An explicit
+ * boolean isError still classifies legacy records whose content is not an array, while
+ * a missing isError needs a recognized call identity to use the legacy text fallback.
+ * @param {Record<string, unknown>} message
+ * @returns {{ content: unknown, failed: boolean, identity: { id: string | undefined, ids: string[], conflict: boolean }, body: string } | null}
+ */
+function readDirectResult(message) {
+  if (message.role !== undefined && message.role !== 'tool') return null;
+  if (message.isError !== undefined && typeof message.isError !== 'boolean') return null;
+  const content = message.content;
+  if (Array.isArray(content)) {
+    if (content.some(block => isRecord(block) && block.type === 'tool-result')) return null;
+  } else if (message.isError === undefined) {
+    return null;
+  }
+  const body = textOf(content);
+  const identity = resultCallIdentity(message);
+  if (message.isError === undefined && identity.ids.length === 0) return null;
+  return {
+    content,
+    failed: message.isError === true
+      || (message.isError === undefined && body.startsWith('Error: code run failed')),
+    identity,
+    body,
+  };
+}
+
+/** Read one tool/result message from either the current v4 shape or the retired v3 wrapper. */
+function readResultMessage(message) {
+  return message.role === 'user' ? readV3Result(message) : readDirectResult(message);
+}
+
+function routeCompletion(event, context) {
+  const inScan = event.time >= context.scanCutoff && event.time <= context.now;
+  const inAssist = context.assist !== null && event.time >= context.assistCutoff && event.time <= context.now;
+  if (!inScan && !inAssist) return;
+  // Only the plugin-appended final standalone text block counts. Marker-looking text
+  // in raw tool output or a nested error forwarded as one body must not look assisted.
+  const marker = parseDiagnosticBlock(event.content);
+  // A failure never counts as recovered, even if its text carries a recovered marker.
+  const failureMarker = event.failed && marker !== undefined && marker.action !== 'recovered' ? marker : undefined;
+  const recovery = !event.failed && marker !== undefined && marker.category === 'runtime' && marker.action === 'recovered';
+  if (inScan) applyCompletion(context.scan[event.source], event, failureMarker, recovery);
+  if (inAssist) applyCompletion(context.assist[event.source], event, failureMarker, recovery);
+}
+
+function applyCompletion(state, event, marker, recovery) {
+  if (event.failed) addFailure(state, marker, event.code, event.tool);
+  else {
+    if (recovery) state.recoveries += 1;
+    addSuccess(state, event.tool);
+  }
+}
+
+/**
+ * End one session log's contribution to the next-call proxy. A pending failure must not
+ * be resolved by a same-named tool call from a different session log or time window.
+ */
+function finishLog(context) {
+  for (const window of [context.scan, context.assist]) {
+    if (window === null) continue;
+    for (const state of [window.result, window.subcall]) {
+      for (const entry of state.tools.values()) entry.pending = false;
+    }
+  }
+}
+
+/** Stream one JSONL or zstd-compressed JSONL log; never prints or retains record contents. */
+function scanFile(file, context) {
+  const { counters } = context;
+  let raw;
+  try { raw = readFileSync(file); } catch { counters.filesSkipped += 1; return; }
+  let text;
   try {
-    baseline = JSON.parse(readFileSync(BASELINE, 'utf8'));
-  } catch {
-    // first run: an empty baseline is the correct starting point
+    text = file.endsWith('.zstd') ? zstdDecompressSync(raw).toString('utf8') : raw.toString('utf8');
+  } catch { counters.filesSkipped += 1; return; }
+  counters.filesRead += 1;
+  const calls = new Map();
+  // Walk line boundaries with indexOf instead of split(), so one large log does not
+  // duplicate its whole body into an array of line strings.
+  let start = 0;
+  while (start < text.length) {
+    const newline = text.indexOf('\n', start);
+    const end = newline === -1 ? text.length : newline;
+    const line = text.slice(start, end);
+    start = newline === -1 ? text.length : newline + 1;
+    if (!TOOL_TYPE.test(line)) continue;
+    let record;
+    try { record = JSON.parse(line); } catch { counters.malformed += 1; continue; }
+    counters.parsed += 1;
+    if (!isRecord(record)) { counters.malformed += 1; continue; }
+    if (record.type === 'tool/call') {
+      const data = record.data;
+      if (!isRecord(data)) { counters.malformed += 1; continue; }
+      const callId = data.callId;
+      if (typeof callId !== 'string' || callId === '') { counters.malformed += 1; continue; }
+      const tool = safeToolName(data.name);
+      // Only a paired call may name a result; calls without a safe name or beyond the
+      // bound simply leave their results unattributed (unknown tool).
+      if (tool === undefined || (calls.size >= MAX_CALLS && !calls.has(callId))) continue;
+      calls.set(callId, tool);
+      continue;
+    }
+    if (record.type !== 'tool/result' && record.type !== 'tool/ptc-dispatch') {
+      counters.ignored += 1;
+      continue;
+    }
+    const time = record.time;
+    if (typeof time !== 'number' || !Number.isFinite(time)) { counters.malformed += 1; continue; }
+    const data = record.data;
+    if (!isRecord(data)) { counters.malformed += 1; continue; }
+    if (record.type === 'tool/result') {
+      const message = data.message;
+      if (!isRecord(message)) { counters.malformed += 1; continue; }
+      const result = readResultMessage(message);
+      if (result === null) { counters.malformed += 1; continue; }
+      const tool = result.identity.id === undefined ? undefined : calls.get(result.identity.id);
+      // Drop every id this result named, including conflicting ones, so a stale call
+      // mapping cannot be paired with a later result.
+      for (const id of result.identity.ids) calls.delete(id);
+      routeCompletion({
+        source: 'result', failed: result.failed, tool, content: result.content, code: hostErrorCode(data.error), time,
+      }, context);
+      continue;
+    }
+    if (data.isError !== true && data.isError !== false) { counters.malformed += 1; continue; }
+    routeCompletion({
+      source: 'subcall',
+      failed: data.isError === true,
+      tool: safeToolName(data.name),
+      content: data.content,
+      code: hostErrorCode(data.error),
+      time,
+    }, context);
   }
 }
-// --init rebuilds the file from the current rules, so a previous status must not survive a
-// rule change. The baseline is only written after the scan succeeds: emptying it first would
-// destroy the history of a workflow whose whole point is remembering what was analysed.
 
-  const scanned = collect(cutoffFor(since));
-const now = new Date().toISOString();
-const fresh = [];
-const open = [];
-const known = [];
-
-for (const entry of [...scanned.values()].sort((left, right) => right.count - left.count)) {
-  const previous = baseline.signatures[entry.key];
-  const decided = previous?.note !== undefined && previous.status !== undefined
-    ? { status: previous.status, note: previous.note }
-    : classify(entry.key);
-  const delta = previous === undefined ? entry.count : entry.count - (previous.count ?? 0);
-  baseline.signatures[entry.key] = {
-    kind: entry.kind,
-    count: entry.count,
-    status: decided.status,
-    note: decided.note,
-    firstSeen: previous?.firstSeen ?? now,
-    lastSeen: now,
-    // `lastSeen` moves on every scan, so it says nothing about whether a failure is still
-    // happening; `lastGrew` is the timestamp that answers that.
-    lastGrew: previous === undefined || entry.count > (previous.count ?? 0) ? now : (previous.lastGrew ?? now),
-    samples: entry.samples.slice(0, 2),
+/**
+ * Scan all projects/sessions under sessionsDir and return structured statistics.
+ * @param {{ sessionsDir?: string, now?: number, sinceDays?: number, assistHours?: number }} [options]
+ * @returns {object} finalized statistics.
+ */
+export function scanSessions(options = {}) {
+  const { sinceDays, assistHours } = options;
+  const now = options.now ?? Date.now();
+  const root = options.sessionsDir ?? defaultSessionsDir();
+  let projects;
+  try { projects = readdirSync(root, { withFileTypes: true }); } catch {
+    throw new Error('no session directory at ' + root + '; set DSH_HOME if this install keeps its sessions elsewhere');
+  }
+  const scanCutoff = sinceDays === undefined ? -Infinity : now - sinceDays * DAY_MS;
+  const assistCutoff = assistHours === undefined ? null : now - assistHours * HOUR_MS;
+  const scan = createWindowState();
+  const assist = assistCutoff === null ? null : createWindowState();
+  const counters = { filesRead: 0, filesSkipped: 0, dirsSkipped: 0, parsed: 0, malformed: 0, ignored: 0 };
+  const context = { counters, scan, assist, scanCutoff, assistCutoff, now };
+  for (const project of projects) {
+    if (!project.isDirectory()) continue;
+    const projectPath = join(root, project.name);
+    let sessions;
+    try { sessions = readdirSync(projectPath, { withFileTypes: true }); } catch { counters.dirsSkipped += 1; continue; }
+    for (const session of sessions) {
+      if (!session.isDirectory()) continue;
+      const sessionPath = join(projectPath, session.name);
+      let entries;
+      try { entries = readdirSync(sessionPath, { withFileTypes: true }); } catch { counters.dirsSkipped += 1; continue; }
+      const name = selectLogFile(sessionPath, entries);
+      if (name !== undefined) {
+        scanFile(join(sessionPath, name), context);
+        finishLog(context);
+      }
+    }
+  }
+  return {
+    now,
+    sinceDays,
+    assistHours,
+    scanCutoff: sinceDays === undefined ? null : scanCutoff,
+    assistCutoff,
+    counters,
+    scan: { result: finalizeSource(scan.result), subcall: finalizeSource(scan.subcall) },
+    assist: assist === null ? null : { result: finalizeSource(assist.result), subcall: finalizeSource(assist.subcall) },
   };
-  // A signature that is new *and already decided* is recorded but not printed: the README's
-  // promise is "only what is new or still growing", and flooding the output with failures that
-  // were classified as not-ours would hide the ones that need a decision.
-  if (previous === undefined) {
-    if (decided.status === 'open') fresh.push(entry);
-    else known.push({ ...entry, delta: entry.count, status: decided.status });
-  } else if (decided.status === 'open' && delta > 0) open.push({ ...entry, delta });
-  else if (verbose) known.push({ ...entry, delta, status: decided.status });
 }
 
-baseline.scannedAt = now;
-// Written beside the target and renamed: a crash mid-write must not leave a truncated file
-// where the only history of analysed signatures lives.
-const temporary = BASELINE + '.tmp';
-writeFileSync(temporary, JSON.stringify(baseline, null, 2) + '\n');
-renameSync(temporary, BASELINE);
-
-if (!init) {
-  const line = (mark, entry, extra = '') => {
-    console.log(mark.padEnd(6) + String(entry.count).padStart(5) + '  ' + entry.key);
-    for (const sample of entry.samples) console.log('        ' + sample.replace(/\n/g, ' | ').slice(0, 240));
-    if (extra !== '') console.log('        ' + extra);
-  };
-  if (fresh.length === 0 && open.length === 0) console.log('no new or growing failure signatures');
-  for (const entry of fresh) line('NEW', entry);
-  for (const entry of open) line('OPEN+' + entry.delta, entry);
-  if (!verbose && known.length > 0) {
-    console.log('');
-    console.log('(' + known.length + ' new signature(s) were already classified as handled or ignored; --verbose lists them)');
+function formatSource(label, source, verbose) {
+  const out = [];
+  if (source.failures === 0) {
+    out.push(label + ': no failures');
+  } else {
+    out.push(label + ': ' + source.failures + ' failure(s), ' + source.distinctGroups + ' group(s), ' + source.repeats + ' repeat(s) (same-group only)');
+    const width = Math.max(5, ...source.groups.map(group => group.key.length));
+    for (const group of source.groups) {
+      out.push('  ' + group.key.padEnd(width) + '  ' + group.count + (group.repeats > 0 ? ' (same-group repeat ' + group.repeats + ')' : ''));
+    }
+    out.push('  next same-tool call succeeded (proxy, not a saving): ' + source.proxy.nextSucceeded + '/' + source.knownToolFailures
+      + ' known-tool failure(s); next failed ' + source.proxy.nextFailed + ', no next call ' + source.proxy.noNext
+      + ', unknown tool ' + source.unknownToolFailures);
+    if (verbose) {
+      if (source.tools.length === 0) out.push('  tool detail (' + label + '): none');
+      else {
+        out.push('  tool detail (' + label + '):');
+        for (const tool of source.tools) {
+          out.push('    ' + tool.name + '  failures=' + tool.failures + ' nextSucceeded=' + tool.nextSucceeded
+            + ' nextFailed=' + tool.nextFailed + ' noNext=' + tool.noNext);
+        }
+      }
+    }
   }
+  out.push('  recovered markers on successful calls: ' + source.recoveries + ' (not counted as failures or in the assistance denominator)');
+  return out;
+}
+
+/** Format finalized statistics as a plain-text report (deterministic key ordering). */
+export function formatReport(stats, options = {}) {
+  const verbose = options.verbose === true;
+  const iso = ms => new Date(ms).toISOString();
+  const counters = stats.counters;
+  const out = [];
+  out.push('PTC failure scan (read-only)');
+  out.push('logs: ' + counters.filesRead + ' read, ' + counters.filesSkipped + ' skipped, ' + counters.dirsSkipped
+    + ' unreadable; records: ' + counters.parsed + ' parsed, ' + counters.malformed + ' malformed, ' + counters.ignored + ' ignored');
+  out.push(stats.scanCutoff === null
+    ? 'window: all events with time <= ' + iso(stats.now)
+    : 'window: last ' + stats.sinceDays + ' day(s), event time >= ' + iso(stats.scanCutoff) + ' and <= ' + iso(stats.now));
+  out.push('');
+  out.push(...formatSource('result', stats.scan.result, verbose));
+  out.push('');
+  out.push(...formatSource('subcall', stats.scan.subcall, verbose));
+  if (stats.assist !== null) {
+    out.push('');
+    out.push('assist window: last ' + stats.assistHours + 'h, event time >= ' + iso(stats.assistCutoff) + ' and <= ' + iso(stats.now));
+    const total = stats.assist.result.failures + stats.assist.subcall.failures;
+    const marked = stats.assist.result.marked + stats.assist.subcall.marked;
+    out.push('failures carrying a structured diagnostic marker: ' + marked + '/' + total
+      + (total === 0 ? '' : ' (' + Math.round((marked / total) * 100) + '%)')
+      + '; unmarked failures are not counted as assisted; the denominator is all failures in this window');
+    out.push(...formatSource('result', stats.assist.result, verbose));
+    out.push(...formatSource('subcall', stats.assist.subcall, verbose));
+  }
+  out.push('');
+  out.push('markers: suggested = advice, candidate = validated shadow candidate not executed, recovered = runtime recovery on a successful call');
+  out.push('repeats: same-group repeats only; the unknown bucket and the overflow other bucket never count as repeats, and repeats do not establish retries or a shared root cause');
+  out.push('next-call proxy: a later successful call of the same tool in the same source and session log; not a measured saving');
+  out.push('assistance denominator: all failures in the assist window (marked + unmarked); recovered successes are not part of failure counts or this denominator');
+  out.push('recoveries are counted only on successful calls; failed results are never counted as recovered');
   if (verbose) {
-    console.log('--- known (not printed without --verbose)');
-    for (const entry of known) line(entry.status, entry, 'delta +' + entry.delta);
+    const overflow = window => 'result=' + window.result.groupOverflow + '/' + window.result.toolOverflow
+      + ' subcall=' + window.subcall.groupOverflow + '/' + window.subcall.toolOverflow;
+    out.push('detail: group/tool overflow (groups/tools): scan ' + overflow(stats.scan)
+      + (stats.assist === null ? '' : '; assist ' + overflow(stats.assist)));
+    out.push('baseline: tools/ptc-error-baseline.json is not read or written by this scanner');
   }
-  if (assistHours !== undefined) reportAssist(assistHours, baseline.signatures);
-  const every = Object.values(baseline.signatures);
-  const openAll = every.filter(entry => entry.status === 'open');
-  // An open signature that has not grown for a fortnight is history, not work. Counting it as
-  // "open" forever is what made the backlog look like a to-do list nobody could finish.
-  const dormantCutoff = Date.now() - DORMANT_DAYS * 24 * 60 * 60 * 1000;
-  const dormant = openAll.filter(entry => Date.parse(entry.lastGrew ?? entry.firstSeen) < dormantCutoff);
-  console.log('');
-  console.log('baseline: ' + every.length + ' signatures, ' + fresh.length + ' new, ' + open.length + ' growing'
-    + (openAll.length === 0 ? '' : ', ' + openAll.length + ' open (' + dormant.length + ' dormant for over '
-      + DORMANT_DAYS + ' days)'));
+  return out.join('\n');
 }
+
+/** Migration text for the removed --init baseline rebuild. */
+export function migrationMessage() {
+  return [
+    'The legacy --init baseline rebuild is no longer supported. This scanner is read-only and did not scan or write anything.',
+    'tools/ptc-error-baseline.json (if present) was left untouched; it is not read or written anymore.',
+    'Failures are aggregated fresh on every run from structured diagnostic markers, host error codes, and one unknown bucket, so no baseline is needed.',
+    'Run `node tools/scan-ptc-errors.mjs` for a report; remove the old baseline file yourself only if you no longer want to keep it.',
+  ].join('\n');
+}
+
+/** CLI entry point. Returns the exit code instead of exiting, so it can be tested. */
+export async function main(argv = process.argv.slice(2), env = process.env, stdout = process.stdout, stderr = process.stderr) {
+  let options;
+  try { options = parseArgs(argv); } catch (error) {
+    if (!(error instanceof UsageError)) throw error;
+    stderr.write(error.message + '\n\n' + USAGE + '\n');
+    return 2;
+  }
+  if (options.help) { stdout.write(USAGE + '\n'); return 0; }
+  if (options.init) { stdout.write(migrationMessage() + '\n'); return 0; }
+  const sessionsDir = defaultSessionsDir(env);
+  if (!existsSync(sessionsDir)) {
+    stderr.write('no session directory at ' + sessionsDir + '; set DSH_HOME if this install keeps its sessions elsewhere\n');
+    return 2;
+  }
+  let stats;
+  try {
+    stats = scanSessions({ sessionsDir, now: Date.now(), sinceDays: options.sinceDays, assistHours: options.assistHours });
+  } catch (error) {
+    stderr.write('scan failed: ' + (error instanceof Error ? error.message : String(error)) + '\n');
+    return 2;
+  }
+  stdout.write(formatReport(stats, { verbose: options.verbose }) + '\n');
+  return 0;
+}
+
+if (import.meta.main) {
+  const code = await main();
+  if (code !== 0) process.exitCode = code;
 }

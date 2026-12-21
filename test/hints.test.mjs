@@ -1,53 +1,77 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { declaresToolsHint, notesFor, shadowedToolsHint, textOf } from '../lib/hints.js';
+import * as hints from '../lib/hints.js';
+import { bashVariableHint, hintForFailure, regexHint, shadowedToolsHint, textOf, unknownJobHint } from '../lib/hints.js';
+
+const hint = (text, extra = {}) => hintForFailure({ text, ...extra });
 
 describe('textOf', () => {
-  it('joins text blocks and ignores anything else', () => {
+  it('joins text blocks, reads raw strings, and ignores anything else', () => {
     assert.equal(textOf([{ type: 'text', text: 'a' }, { type: 'image' }, { type: 'text', text: 'b' }]), 'a\nb');
+    assert.equal(textOf('raw'), 'raw');
     assert.equal(textOf(undefined), '');
+    assert.equal(textOf({ type: 'text', text: 'x' }), '');
   });
 });
 
-describe('notesFor', () => {
-  it('routes the registry lookup from the caller', () => {
-    const notes = notesFor({
-      text: 'TypeError: tools.read is not a function',
-      isToolRegistered: name => name === 'read',
-    });
-    assert.equal(notes.length, 1);
-    assert.match(notes[0], /`read` is a registered tool/);
-    assert.equal(notesFor({ text: 'TypeError: tools.read is not a function' }).length, 0, 'no lookup, no claim');
-  });
-
-  it('says nothing about a failure with no known shape', () => {
-    assert.deepEqual(notesFor({ text: 'Error: something broke' }), []);
-  });
-
+describe('text-based helpers', () => {
   it('explains a Rust regex rejection by the construct it names', () => {
-    const notes = notesFor({ text: 'grep pattern rejected by ripgrep: unclosed character class' });
-    assert.equal(notes.length, 1);
-    assert.match(notes[0], /character class/);
+    assert.match(regexHint('grep pattern rejected by ripgrep: unclosed character class'), /character class/);
+    assert.match(regexHint('nothing to repeat'), /no preceding expression/);
+  });
+
+  it('routes the registry lookup from the caller', () => {
+    const text = 'TypeError: tools.read is not a function';
+    const hintText = shadowedToolsHint(text, name => name === 'read');
+    assert.match(hintText, /`read` is a registered tool/);
+    assert.equal(hintForFailure({ text }), undefined, 'no lookup, no claim');
+    const result = hintForFailure({ text, isToolRegistered: name => name === 'read' });
+    assert.equal(result.category, 'usage');
+    assert.match(result.message, /keeps its scope/);
+    assert.match(result.message, /Rename|rename/);
   });
 
   it('explains a bash variable only when the program interpolated it', () => {
     const text = 'ReferenceError: PIPESTATUS is not defined';
-    assert.equal(notesFor({ text: 'x ${PIPESTATUS[0]}' }).length, 0, 'without the failure there is nothing to explain');
+    assert.equal(hintForFailure({ text: 'x ${PIPESTATUS[0]}' }), undefined, 'without the failure there is nothing to explain');
     const program = 'echo "rc=${PIPESTATUS[0]}"';
-    assert.equal(notesFor({ text: 'Error: something else', program }).length, 0, 'another error is not this shape');
-    const notes = notesFor({ text: 'Error: code run failed (exception): ' + text, program });
-    assert.match(notes[0], /bash variable/);
-    assert.equal(notesFor({ text: 'ReferenceError: PIPESTATUS is not defined', program: 'echo "no expansion"' }).length, 0, 'a program that never interpolated it is not this shape');
+    assert.equal(hintForFailure({ text: 'Error: something else', program }), undefined, 'another error is not this shape');
+    const notes = hintForFailure({ text: 'Error: code run failed (exception): ' + text, program });
+    assert.match(notes.message, /bash variable/);
+    assert.equal(hintForFailure({ text, program: 'echo "no expansion"' }), undefined, 'a program that never interpolated it is not this shape');
+    assert.equal(bashVariableHint(text, 'const PIPESTATUS = 1; ${PIPESTATUS[0]}'), undefined, 'a declared name is a scope bug');
   });
 
+  it('explains an unknown name read inside a template', () => {
+    const program = 'const r = await tools.bash({ command: `cd ${ROOTish} && ls` });';
+    const result = hintForFailure({ text: 'Error: ReferenceError: ROOTish is not defined', program });
+    assert.match(result.message, /never defines `ROOTish`/);
+    assert.match(result.message, /If that template literal is a shell command/);
+    assert.equal(hintForFailure({ text: 'Error: ReferenceError: ROOTish is not defined', program: 'const ROOTish = 1; const r = await tools.bash({ command: `${ROOTish}` });' }), undefined);
+  });
+
+  it('explains a job id this session does not know', () => {
+    const text = 'Error: unknown job bash-dd20fdaa4cc84121';
+    const result = hintForFailure({ text, name: 'job_output' });
+    assert.equal(result.category, 'usage');
+    assert.match(result.message, /bash-dd20fdaa4cc84121/);
+    assert.match(result.message, /job_list/);
+    assert.match(result.message, /session/);
+    assert.equal(hintForFailure({ text: 'Error: unknown job x1', name: 'bash' }), undefined, 'other tools are not this shape');
+    assert.match(unknownJobHint(text, 'job_output'), /job_list/);
+  });
+});
+
+describe('program-shaped hints', () => {
   it('explains the two shapes that need the program text', () => {
-    const stdout = notesFor({
+    const stdout = hintForFailure({
       text: "Cannot read properties of undefined (reading 'text')",
       program: 'r.stdout.text',
     });
-    assert.match(stdout[0], /foreground/);
-    const batch = notesFor({ text: 'ToolCallError: nope', program: 'await Promise.all([a, b])' });
-    assert.match(batch[0], /allSettled/);
+    assert.match(stdout.message, /foreground/);
+    assert.notEqual(stdout.category, 'arguments');
+    const batch = hintForFailure({ text: 'ToolCallError: nope', program: 'await Promise.all([a, b])' });
+    assert.match(batch.message, /allSettled/);
   });
 
   it('explains an MCP result read through its unwrapped payload', () => {
@@ -56,37 +80,33 @@ describe('notesFor', () => {
       'const all = await tools.mcp__memory__list_memories({ project: "desktop", limit: 50 });',
       "inspect('ALL', all.items.map(x => x.id));",
     ].join('\n');
-    const notes = notesFor({ text, program });
-    assert.equal(notes.length, 1);
-    assert.match(notes[0], /structuredContent/);
-    assert.match(notes[0], /all\.items/);
-    assert.match(notes[0], /inspect/);
-    const wrapped = notesFor({ text, program: 'const all = await tools.mcp__x({}); all.structuredContent.items.map(x => x);' });
-    assert.equal(wrapped.length, 0, 'reading the envelope correctly gets no note');
-    const other = notesFor({ text, program: 'const all = await tools.bash({ command: "ls" }); all.items.map(x => x);' });
-    assert.equal(other.length, 0, 'a value that did not come from an MCP tool is not this shape');
+    const wrap = hintForFailure({ text, program });
+    assert.match(wrap.message, /structuredContent/);
+    assert.match(wrap.message, /all\.items/);
+    assert.match(wrap.message, /inspect/);
+    assert.equal(hintForFailure({ text, program: 'const all = await tools.mcp__x({}); all.structuredContent.items.map(x => x);' }), undefined, 'reading the envelope correctly gets no note');
+    assert.equal(hintForFailure({ text, program: 'const all = await tools.bash({ command: "ls" }); all.items.map(x => x);' }), undefined, 'a value that did not come from an MCP tool is not this shape');
   });
 
   it('explains HTML parsed as JSON when web_fetch returned it', () => {
-    const text = 'Error: code run failed (exception): SyntaxError: Unexpected token \'<\', "<html><hea"... is not valid JSON\n    at JSON.parse (<anonymous>)';
+    const text = "Error: code run failed (exception): SyntaxError: Unexpected token '<', '<html><hea'... is not valid JSON\n    at JSON.parse (<anonymous>)";
     const program = [
       'const a = await tools.web_fetch({ url: "https://api.github.com/repos/x/y/issues/1" });',
       'const j = JSON.parse(a.body.content);',
     ].join('\n');
-    const notes = notesFor({ text, program });
-    assert.equal(notes.length, 1);
-    assert.match(notes[0], /HTML/);
-    assert.match(notes[0], /statusCode/);
-    assert.match(notes[0], /body\.kind/);
+    const result = hintForFailure({ text, program });
+    assert.equal(result.category, 'usage');
+    assert.match(result.message, /HTML/);
+    assert.match(result.message, /statusCode/);
+    assert.match(result.message, /body\.kind/);
   });
 
   it('does not blame the read caps when JSON.parse received HTML', () => {
-    const text = 'Error: code run failed (exception): SyntaxError: Unexpected token \'<\', "<html><hea"... is not valid JSON';
+    const text = "Error: code run failed (exception): SyntaxError: Unexpected token '<', '<html><hea'... is not valid JSON";
     const program = 'const page = await tools.read({ file_path: "page.html" }); const data = JSON.parse(page);';
-    const notes = notesFor({ text, program });
-    assert.equal(notes.length, 1);
-    assert.match(notes[0], /HTML/);
-    assert.doesNotMatch(notes[0], /caps each line/);
+    const result = hintForFailure({ text, program });
+    assert.match(result.message, /HTML/);
+    assert.doesNotMatch(result.message, /caps each line/);
   });
 
   it('explains JSON assembled from a read window cut by the byte cap', () => {
@@ -95,11 +115,10 @@ describe('notesFor', () => {
       'const r = await tools.read({ file_path: "/tmp/plan.json" });',
       'const data = JSON.parse(r.lines.map(l => l.text).join("\\n"));',
     ].join('\n');
-    const notes = notesFor({ text, program });
-    assert.equal(notes.length, 1);
-    assert.match(notes[0], /caps each line at 2000 characters/);
-    assert.match(notes[0], /50 KB/);
-    assert.match(notes[0], /totalLines/);
+    const result = hintForFailure({ text, program });
+    assert.match(result.message, /caps each line at 2000 characters/);
+    assert.match(result.message, /50 KB/);
+    assert.match(result.message, /totalLines/);
   });
 
   it('explains JSON parsed from a capped command tail', () => {
@@ -109,182 +128,164 @@ describe('notesFor', () => {
       'const rr = await tools.bash({ description: "Cat current JSON", command: "cat /tmp/big.json" });',
       'const d = JSON.parse(rr.stdout.text);',
     ].join('\n');
-    const notes = notesFor({ text, program });
-    assert.equal(notes.length, 1);
-    assert.match(notes[0], /command output/);
-    assert.match(notes[0], /keeps only the tail/);
-    assert.match(notes[0], /replacement character/);
-    assert.match(notes[0], /readFile/);
-    assert.equal(notesFor({ text, program: 'const x = 1;' }).length, 0, 'no JSON.parse, no claim');
+    const result = hintForFailure({ text, program });
+    assert.match(result.message, /command output/);
+    assert.match(result.message, /keeps only the tail/);
+    assert.match(result.message, /replacement character/);
+    assert.match(result.message, /readFile/);
+    assert.equal(hintForFailure({ text, program: 'const x = 1;' }), undefined, 'no JSON.parse, no claim');
   });
 
   it('explains JSON parsed from binary text without blaming command output', () => {
     const token = String.fromCharCode(0xFFFD);
     const text = `Error: code run failed (exception): SyntaxError: Unexpected token '${token}'`;
     const program = 'const header = JSON.parse(buf.subarray(4, 40).toString("utf8"));';
-    const notes = notesFor({ text, program });
-    assert.equal(notes.length, 1);
-    assert.match(notes[0], /invalid UTF-8/);
-    assert.doesNotMatch(notes[0], /keeps only the tail/);
-  });
-
-  it('explains a query list above the configured per-call cap', () => {
-    const ten = notesFor({ text: 'Error: invalid arguments: queries must contain at most 10 queries' });
-    assert.equal(ten.length, 1);
-    assert.match(ten[0], /limited to 10 per call/);
-    assert.match(ten[0], /Split the list into calls/);
-    assert.match(ten[0], /did not run/);
-    const one = notesFor({ text: 'Error: invalid arguments: queries must contain at most 1 query' });
-    assert.equal(one.length, 1);
-    assert.match(one[0], /limited to 1 per call/);
-    const bare = notesFor({ text: 'Error: queries must contain at most 4 queries' });
-    assert.equal(bare.length, 1);
-    assert.match(bare[0], /limited to 4 per call/);
-    assert.equal(notesFor({ text: 'Error: queries must contain at most 10 things' }).length, 0, 'another shape gets no claim');
-  });
-
-  it('names memory_write_team for both current and historical missing-content errors', () => {
-    for (const tool of ['memory_write_team', 'memory_write']) {
-      const error = `Error executing tool ${tool}: 1 validation error for ${tool}Arguments`;
-      const notes = notesFor({ text: error + '\ncontent\n  Field required [type=missing]' });
-      assert.equal(notes.length, 1, tool);
-      assert.match(notes[0], /`memory_write_team` tool requires its value in `content`/);
-      assert.match(notes[0], /`text` is not a declared field/);
-      const text = `1 validation error for ${tool}Arguments\ncontent\n  Field required`;
-      for (const name of [undefined, tool, `mcp__memory__${tool}`]) {
-        assert.deepEqual(notesFor({ name, text }), notes, name);
-      }
-      const forwarded = `ToolCallError: Error executing tool ${tool}: ${text}`;
-      assert.deepEqual(notesFor({ name: 'run_code', text: forwarded }), notes);
-      assert.equal(notesFor({ text: error + '\nproject\n  Field required [type=missing]' }).length, 0, tool);
-    }
-  });
-
-  it('rejects a team write hint when the direct call disagrees with the validation class', () => {
-    for (const [tool, other] of [['memory_write_team', 'memory_write'], ['memory_write', 'memory_write_team']]) {
-      const text = `1 validation error for ${tool}Arguments\ncontent\n  Field required`;
-      for (const name of ['memory_write_private', 'mcp__memory__memory_write_private', 'other', other, `mcp__memory__${other}`]) {
-        assert.deepEqual(notesFor({ name, text }), [], name);
-      }
-    }
-  });
-
-  it('does not suggest a team write for unrelated validation errors', () => {
-    for (const error of [
-      'validation error for memory_write_privateArguments\ncontent',
-      'validation error for memory_write_teamArgumentsExtra\ncontent',
-      'validation error for memory_write_teamArguments\nother_content',
-      'Error executing tool other: 1 validation error for memory_write_teamArguments\ncontent',
-    ]) {
-      assert.equal(notesFor({ text: error + '\n  Field required [type=missing]' }).length, 0, error);
-    }
+    const result = hintForFailure({ text, program });
+    assert.match(result.message, /invalid UTF-8/);
+    assert.doesNotMatch(result.message, /keeps only the tail/);
   });
 
   it('explains inline flags rejected by the JavaScript regex parser', () => {
     const text = 'Error: code run failed (exception): SyntaxError: Invalid regular expression: /(?i)trellis|spec/: Invalid group';
     const program = 'const ban = /(?i)trellis|spec|sessionex/;';
-    const notes = notesFor({ text, program });
-    assert.equal(notes.length, 1);
-    assert.match(notes[0], /no inline flags/);
-    assert.match(notes[0], /new RegExp/);
-    assert.equal(notesFor({ text, program: 'const ban = /trellis|spec/;' }).length, 0, 'no inline flag in the pattern, no claim');
+    const result = hintForFailure({ text, program });
+    assert.match(result.message, /no inline flags/);
+    assert.match(result.message, /new RegExp/);
+    assert.equal(hintForFailure({ text, program: 'const ban = /trellis|spec/;' }), undefined, 'no inline flag in the pattern, no claim');
   });
 
-  it('explains any undefined name read inside a template, not only bash specials', () => {
-    const program = 'const r = await tools.bash({ command: `cd ${ROOTish} && ls` });';
-    const notes = notesFor({ text: 'Error: ReferenceError: ROOTish is not defined', program });
-    assert.equal(notes.length, 1);
-    assert.match(notes[0], /never defines `ROOTish`/);
-    assert.match(notes[0], /If that template literal is a shell command/);
+  it('explains a string called as a tag after an unescaped backtick', () => {
+    const tick = String.fromCharCode(96);
+    const slash = String.fromCharCode(92);
+    const program = [
+      'const text = ' + tick + '# Title',
+      '- ' + slash + tick + 'respan-*' + tick + tick + '、more' + tick + ';',
+      'inspect(text);',
+    ].join('\n');
+    const text = 'Error: code run failed (exception): TypeError: "# Title\n- ' + tick + 'respan-*" is not a function';
+    const result = hintForFailure({ text, program, name: 'run_code' });
+    assert.match(result.message, /two template literals/);
+    assert.match(result.message, /line 2, column 14/);
+    assert.match(result.message, /unescaped backtick/);
+    assert.equal(hintForFailure({ text, name: 'run_code' }), undefined, 'the program text is what proves it');
+    assert.equal(hintForFailure({ text, program: 'const s = "x"; s();', name: 'run_code' }), undefined, 'no adjacency, no claim');
+  });
+});
+
+describe('message-only hints', () => {
+  it('says nothing about a failure with no known shape', () => {
+    assert.equal(hintForFailure({ text: 'Error: something broke' }), undefined);
   });
 
-  it('says nothing when the program declares the name it failed to read', () => {
-    const program = 'const ROOTish = 1; const r = await tools.bash({ command: `${ROOTish}` });';
-    assert.equal(notesFor({ text: 'Error: ReferenceError: ROOTish is not defined', program }).length, 0);
+  it('explains a query list above the configured per-call cap', () => {
+    const ten = hint('Error: invalid arguments: queries must contain at most 10 queries');
+    assert.equal(ten.category, 'arguments');
+    assert.match(ten.message, /limited to 10 per call/);
+    assert.match(ten.message, /Split the list into calls/);
+    assert.doesNotMatch(ten.message, /did not run/);
+    assert.match(hint('Error: queries must contain at most 1 query').message, /limited to 1 per call/);
+    assert.match(hint('Error: queries must contain at most 4 queries').message, /limited to 4 per call/);
+    assert.equal(hint('Error: queries must contain at most 10 things'), undefined, 'another shape gets no claim');
   });
 
-  it('explains a job id this session does not know', () => {
-    const notes = notesFor({ text: 'Error: unknown job bash-dd20fdaa4cc84121', name: 'job_output' });
-    assert.equal(notes.length, 1);
-    assert.match(notes[0], /bash-dd20fdaa4cc84121/);
-    assert.match(notes[0], /job_list/);
-    assert.match(notes[0], /session/);
-    assert.equal(notesFor({ text: 'Error: unknown job x1', name: 'bash' }).length, 0, 'other tools are not this shape');
-  });
-
-  it('explains a shadowed `tools` only when the tool is registered', () => {
-    const text = 'TypeError: tools.bash is not a function';
-    assert.equal(shadowedToolsHint(text, () => false), undefined, 'an unknown tool fails the same way with nothing shadowed');
-    const known = shadowedToolsHint(text, name => name === 'bash');
-    assert.match(known, /keeps its scope/);
-    assert.match(known, /Rename|rename/);
-    assert.match(known, /`bash` is a registered tool/);
-    assert.equal(shadowedToolsHint('TypeError: x.bash is not a function', () => true), undefined);
-  });
-
-  it('warns that a `tools` binding outlives the program', () => {
-    assert.match(declaresToolsHint(), /keeps its scope/);
-    assert.match(declaresToolsHint(), /later program/);
+  it('removes the memory_write alias redirect', () => {
+    for (const tool of ['memory_write_team', 'memory_write', 'memory_write_private']) {
+      const text = `Error executing tool ${tool}: 1 validation error for ${tool}Arguments\ncontent\n  Field required [type=missing]`;
+      assert.equal(hint(text), undefined, tool);
+      assert.equal(hint(text, { name: tool }), undefined, tool);
+      assert.equal(hint(text, { name: 'mcp__memory__' + tool }), undefined, tool);
+    }
+    for (const name of ['memory_write_team', 'memory_write_private', 'mcp__memory__memory_write_team']) {
+      assert.equal(Object.hasOwn(hints, name), false, name);
+    }
+    assert.equal(typeof hints.notesFor, 'undefined');
+    assert.equal(typeof hints.declaresToolsHint, 'undefined');
+    assert.equal(typeof hints.memoryContentHint, 'undefined');
   });
 
   it('explains an anchor that occurs more than once', () => {
     const text = 'Error: old_string matched 17 times in "/tmp/a.md"; provide a more specific old_string or set replace_all to true';
-    const notes = notesFor({ text, name: 'edit' });
-    assert.equal(notes.length, 1);
-    assert.match(notes[0], /appears 17 times/);
-    assert.match(notes[0], /replace_all/);
-    assert.equal(notesFor({ text, name: 'grep' }).length, 0);
+    const result = hintForFailure({ text, name: 'edit' });
+    assert.equal(result.category, 'anchor');
+    assert.match(result.message, /appears 17 times/);
+    assert.match(result.message, /replace_all/);
+    assert.equal(hintForFailure({ text, name: 'grep' }), undefined);
   });
 
   it('explains binary content only for read', () => {
-   assert.equal(notesFor({ text: 'cannot read "x": binary file', name: 'read' }).length, 1);
-    assert.equal(notesFor({ text: 'cannot read "x": invalid UTF-8 text', name: 'read' }).length, 1);
-   assert.equal(notesFor({ text: 'cannot read "x": binary file', name: 'grep' }).length, 0);
- });
+    assert.match(hint('cannot read "x": binary file', { name: 'read' }).message, /binary content/);
+    assert.match(hint('cannot read "x": invalid UTF-8 text', { name: 'read' }).message, /binary content/);
+    assert.equal(hint('cannot read "x": binary file', { name: 'grep' }), undefined);
+  });
 
   it('explains a rejected patch hunk whose preview is only its first old line', () => {
     const text = 'Error: Patch rejected before any change (1 problems):\n'
       + '- operation 1 (update src/a.md, patch line 2): cannot patch "src/a.md": hunk at patch line 3 (oldLines) does not match — const old = 1';
-    const notes = notesFor({ text, name: 'apply_patch' });
-    assert.equal(notes.length, 1);
-    assert.match(notes[0], /only the hunk's first old line/);
-    assert.match(notes[0], /one contiguous block/);
-    assert.match(notes[0], /`-- …`/);
-    assert.equal(notesFor({ text, name: 'edit' }).length, 0, 'other tools are not this shape');
+    const result = hintForFailure({ text, name: 'apply_patch' });
+    assert.match(result.message, /only the hunk's first old line/);
+    assert.match(result.message, /one contiguous block/);
+    assert.match(result.message, /`-- …`/);
+    assert.equal(hintForFailure({ text, name: 'edit' }), undefined, 'other tools are not this shape');
     const context = text.replace('(oldLines)', '(context)').replace('— const old = 1', '— ### Heading');
-    const contextNotes = notesFor({ text: context, name: 'apply_patch' });
-    assert.equal(contextNotes.length, 1);
-    assert.match(contextNotes[0], /matched as one file line/);
+    assert.match(hintForFailure({ text: context, name: 'apply_patch' }).message, /matched as one file line/);
     const other = 'Error: Patch rejected before any change (1 problems):\n'
       + '- operation 1 (update src/a.md, patch line 2): cannot modify "src/a.md" because it has not been read';
-    assert.equal(notesFor({ text: other, name: 'apply_patch' }).length, 0, 'other refusals are not hunk mismatches');
+    assert.equal(hintForFailure({ text: other, name: 'apply_patch' }), undefined, 'other refusals are not hunk mismatches');
   });
 
   it('explains that the grep tool has no multiline mode', () => {
     const text = 'Error: grep search failed (exit 2): rg: the literal "' + String.fromCharCode(92) + 'n" is not allowed in a regex'
       + '\n\nConsider enabling multiline mode with the --multiline flag (or -U for short).';
-    const notes = notesFor({ text, name: 'grep' });
-    assert.equal(notes.length, 1);
-    assert.match(notes[0], /without multiline mode/);
-    assert.match(notes[0], /no flag to enable it/);
-    assert.match(notes[0], /rg -U/);
-    const other = 'Error: grep search failed (exit 2): rg: unclosed character class';
-    assert.equal(notesFor({ text: other, name: 'grep' }).length, 0, 'a different rg refusal is not this shape');
+    const result = hintForFailure({ text, name: 'grep' });
+    assert.match(result.message, /without multiline mode/);
+    assert.match(result.message, /no flag to enable it/);
+    assert.match(result.message, /rg -U/);
+    assert.equal(hintForFailure({ text: 'Error: grep search failed (exit 2): rg: unclosed character class', name: 'grep' }), undefined, 'a different rg refusal is not this shape');
+  });
+});
+
+describe('no-argument and escalation hints', () => {
+  it('always states both binding conditions and never claims installation', () => {
+    const result = hint('Error: code run failed (exception): ToolCallError: binding arguments must be lossless JSON');
+    assert.equal(result.category, 'usage');
+    assert.match(result.message, /If the argument was omitted, pass `\{\}` explicitly/);
+    assert.match(result.message, /no value inside the object is `undefined`/);
+    assert.doesNotMatch(result.message, /prelude|installed/i);
   });
 
-  it('explains a string called as a tag after an unescaped backtick', () => {
-    const program = [
-      'const text = `# Title',
-      '- \\`respan-*``、more`;',
-      'inspect(text);',
-    ].join('\n');
-    const text = 'Error: code run failed (exception): TypeError: "# Title\n- `respan-*" is not a function';
-    const notes = notesFor({ text, program, name: 'run_code' });
-    assert.equal(notes.length, 1);
-    assert.match(notes[0], /two template literals/);
-    assert.match(notes[0], /line 2, column 14/);
-    assert.match(notes[0], /unescaped backtick/);
-    assert.equal(notesFor({ text, name: 'run_code' }).length, 0, 'the program text is what proves it');
-    assert.equal(notesFor({ text, program: 'const s = "x"; s();', name: 'run_code' }).length, 0, 'no adjacency, no claim');
+  it('suggests escalation field fixes only when enabled, without implying approval', () => {
+    const floor = "Error: code run failed (exception): ToolCallError: sandbox escalation to \"workspace-write\" is not strictly wider than this call's current \"danger-full-access\" mode";
+    assert.equal(hintForFailure({ text: floor, name: 'bash' }), undefined, 'off by default');
+    const result = hintForFailure({ text: floor, name: 'bash', allowEscalation: true });
+    assert.equal(result.category, 'usage');
+    assert.match(result.message, /cannot widen this call's standing mode/);
+    assert.match(result.message, /DSH's own approval/);
+    assert.doesNotMatch(result.message, /will be approved|approved automatically|auto-approved/i);
+    const pair = hintForFailure({ text: 'Error: invalid escalation: sandbox_permissions requires a justification', allowEscalation: true });
+    assert.match(pair.message, /needs `sandbox_permissions` and a non-blank `justification`/);
+    const unavailable = hintForFailure({ text: 'Error: code run failed (exception): ToolCallError: sandbox_permissions and justification are not available in this composition (x)', allowEscalation: true });
+    assert.match(unavailable.message, /omit both fields/);
+    const justification = hintForFailure({ text: 'Error: invalid justification: expected a non-empty sentence', allowEscalation: true });
+    assert.match(justification.message, /non-blank `justification`/);
+    assert.equal(hintForFailure({ text: 'Error: approval cancelled by the user', allowEscalation: true }), undefined, 'cancellation is not field advice');
+    assert.equal(hintForFailure({ text: 'Error: sandbox_permissions field not available', allowEscalation: true }), undefined, 'loose mentions are not refusals');
+  });
+});
+
+describe('hintForFailure contract', () => {
+  it('returns one plain object with an allowed category', () => {
+    const cases = [
+      ['Error: invalid arguments: queries must contain at most 2 queries', {}],
+      ['Error: old_string matched 2 times in "a"', { name: 'edit' }],
+      ['Error: binding arguments must be lossless JSON', {}],
+      ['Error: something broke', {}],
+    ];
+    for (const [text, extra] of cases) {
+      const result = hintForFailure({ text, ...extra });
+      if (result === undefined) continue;
+      assert.ok(['arguments', 'anchor', 'usage'].includes(result.category), result.category);
+      assert.equal(typeof result.message, 'string');
+      assert.equal(Object.hasOwn(result, 'action'), false, 'the caller owns the marker action');
+    }
   });
 });

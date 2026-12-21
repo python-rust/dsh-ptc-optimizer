@@ -1,203 +1,285 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, describe, it } from 'node:test';
-import { clampReadWindow, describeMissingRead, describeMissingWorkdir, describeReadDirectory, findNamed, listing, nearestExistingDirectory, normalizePathArg, repairReadPath } from '../lib/paths.js';
+import { after, describe, it, mock } from 'node:test';
+import * as paths from '../lib/paths.js';
+import {
+  describeMissingRead, describeMissingSearchPath, describeMissingWorkdir, describeReadDirectory,
+  describeReadWindow, isWorkspaceRoot, listing, nearestExistingDirectory, resolveLocalPath,
+} from '../lib/paths.js';
 
 const root = mkdtempSync(join(tmpdir(), 'ptc-paths-'));
+const outside = mkdtempSync(join(tmpdir(), 'ptc-paths-outside-'));
 mkdirSync(join(root, 'src', 'gateway'), { recursive: true });
+mkdirSync(join(root, 'case'), { recursive: true });
+writeFileSync(join(root, 'README.md'), '# title\n');
 writeFileSync(join(root, 'src', 'gateway', 'mod.rs'), 'fn main() {}\n');
 writeFileSync(join(root, 'src', 'gateway', 'takeover.rs'), '');
-writeFileSync(join(root, 'README.md'), '# title\n');
-after(() => { rmSync(root, { recursive: true, force: true }); });
+writeFileSync(join(root, 'case', 'Data.json'), '{}\n');
+writeFileSync(join(root, 'lines.txt'), ['one', 'two', 'three', 'four', 'five', ''].join('\n'));
+writeFileSync(join(root, '.hidden'), 'x');
+writeFileSync(join(outside, 'secret.txt'), 'secret');
+mkdirSync(join(outside, 'private'));
+writeFileSync(join(outside, 'private', 'leak.txt'), 'leak');
+symlinkSync(outside, join(root, 'escape'));
+const large = join(root, 'large');
+mkdirSync(large, { recursive: true });
+writeFileSync(join(large, 'Data.json'), '{}\n');
+for (let i = 0; i < 139; i += 1) writeFileSync(join(large, 'entry-' + String(i).padStart(3, '0') + '.txt'), '');
+after(() => {
+  rmSync(root, { recursive: true, force: true });
+  rmSync(outside, { recursive: true, force: true });
+});
 
-/**
- * Write a file under the scratch root.
- * @param {string} name - a path relative to the root.
- * @param {string} text - the contents.
- * @returns {string} the file's absolute path.
- */
-function writeUnder(name, text) {
-  const target = join(root, name);
-  writeFileSync(target, text);
-  return target;
+/** Make one path look absent even on a case-insensitive filesystem. */
+function withMissingStat(target, fn) {
+  const original = fs.statSync;
+  const stub = mock.method(fs, 'statSync', function (path, ...args) {
+    if (path === target) {
+      const error = new Error('ENOENT');
+      error.code = 'ENOENT';
+      throw error;
+    }
+    return original.call(fs, path, ...args);
+  });
+  try {
+    return fn();
+  } finally {
+    stub.mock.restore();
+  }
 }
 
-describe('nearestExistingDirectory', () => {
-  it('climbs to the closest directory that exists', () => {
-    assert.equal(nearestExistingDirectory(join(root, 'src', 'missing', 'deep')), join(root, 'src'));
+describe('isWorkspaceRoot', () => {
+  it('accepts an absolute existing directory only', () => {
+    assert.equal(isWorkspaceRoot(root), true);
+    assert.equal(isWorkspaceRoot(join(root, 'README.md')), false);
+    assert.equal(isWorkspaceRoot(join(root, 'missing')), false);
+    assert.equal(isWorkspaceRoot('relative'), false);
+    assert.equal(isWorkspaceRoot(undefined), false);
+  });
+});
+
+describe('resolveLocalPath', () => {
+  it('resolves relative and absolute paths inside the root', () => {
+    assert.equal(resolveLocalPath('src/gateway/mod.rs', root), join(root, 'src', 'gateway', 'mod.rs'));
+    assert.equal(resolveLocalPath(join(root, 'README.md'), root), join(root, 'README.md'));
+    assert.equal(resolveLocalPath('src/new/deep.txt', root), join(root, 'src', 'new', 'deep.txt'));
   });
 
-  it('returns the directory itself when it exists', () => {
-    assert.equal(nearestExistingDirectory(join(root, 'src')), join(root, 'src'));
+  it('refuses paths outside the root, through dot-dot, absolute paths and symlinks', () => {
+    assert.equal(resolveLocalPath('../outside/secret.txt', root), undefined);
+    assert.equal(resolveLocalPath(join(outside, 'secret.txt'), root), undefined);
+    assert.equal(resolveLocalPath('escape/secret.txt', root), undefined);
+    assert.equal(resolveLocalPath('escape/missing.txt', root), undefined);
+    assert.equal(resolveLocalPath('escape/private/leak.txt', root), undefined);
+  });
+
+  it('needs a reliable root', () => {
+    assert.equal(resolveLocalPath('README.md', undefined), undefined);
+    assert.equal(resolveLocalPath('README.md', join(root, 'missing')), undefined);
+    assert.equal(resolveLocalPath(undefined, root), undefined);
+  });
+});
+
+describe('nearestExistingDirectory', () => {
+  it('climbs to the closest directory that exists inside the root', () => {
+    assert.equal(nearestExistingDirectory(join(root, 'src', 'missing', 'deep'), root), join(root, 'src'));
+    assert.equal(nearestExistingDirectory(join(root, 'missing', 'deep'), root), root);
+    assert.equal(nearestExistingDirectory(join(root, 'src'), root), join(root, 'src'));
+  });
+
+  it('returns nothing for a missing root or a path outside it', () => {
+    assert.equal(nearestExistingDirectory(join(root, 'src'), join(root, 'missing')), undefined);
+    assert.equal(nearestExistingDirectory(join(outside, 'private', 'leak.txt'), root), undefined);
   });
 });
 
 describe('listing', () => {
-  it('sorts entries and marks directories', () => {
+  it('sorts visible entries and marks directories', () => {
     assert.deepEqual(listing(join(root, 'src', 'gateway')), ['mod.rs', 'takeover.rs']);
-    assert.deepEqual(listing(join(root)), ['README.md', 'src/']);
+    assert.deepEqual(listing(root), ['README.md', 'case/', 'escape', 'large/', 'lines.txt', 'src/']);
   });
 
   it('returns nothing for a path that is not a directory', () => {
     assert.deepEqual(listing(join(root, 'nope')), []);
-  });
-});
-
-describe('findNamed', () => {
-  it('finds a file by name below a directory', () => {
-    assert.deepEqual(findNamed(root, 'mod.rs'), { matches: [join(root, 'src', 'gateway', 'mod.rs')], truncated: false });
+    assert.deepEqual(listing(join(root, 'README.md')), []);
   });
 
-  it('reports no match without claiming a truncated search', () => {
-    assert.deepEqual(findNamed(root, 'absent.rs'), { matches: [], truncated: false });
-  });
-});
-
-describe('repairReadPath', () => {
-  it('leaves an existing file alone', () => {
-    assert.equal(repairReadPath(join(root, 'README.md')), undefined);
-  });
-
-  it('never guesses for a relative path', () => {
-    assert.equal(repairReadPath('src/gateway/mod.rs'), undefined);
-  });
-
-  it('does not invent a path when no sibling matches', () => {
-    assert.equal(repairReadPath(join(root, 'src', 'gateway', 'absent.rs')), undefined);
+  it('reads only the bounded sample of a large directory', () => {
+    let reads = 0;
+    const originalOpen = fs.opendirSync;
+    const openStub = mock.method(fs, 'opendirSync', function (...args) {
+      const handle = originalOpen.apply(fs, args);
+      return {
+        readSync() {
+          reads += 1;
+          return handle.readSync();
+        },
+        closeSync() { return handle.closeSync(); },
+      };
+    });
+    let entries;
+    try {
+      entries = listing(large);
+    } finally {
+      openStub.mock.restore();
+    }
+    assert.equal(entries.length, 128);
+    assert.equal(reads, 128);
+    assert.deepEqual(entries, [...entries].sort());
   });
 });
 
 describe('describeMissingRead', () => {
-  it('names the directory, its entries and where the name does exist', () => {
-    const text = describeMissingRead(join(root, 'src', 'gateway', 'missing.rs'));
+  it('names the nearest existing directory and its bounded entries', () => {
+    const text = describeMissingRead(join(root, 'src', 'gateway', 'missing.rs'), root);
     assert.match(text, /does not exist/);
-    assert.match(text, /nearest existing directory is /);
+    assert.match(text, /nearest existing directory inside the workspace is/);
     assert.match(text, /mod\.rs, takeover\.rs/);
-    assert.match(text, /No file named missing\.rs exists below it/);
   });
 
-  it('points at the real file when only the directory was wrong', () => {
-    const text = describeMissingRead(join(root, 'src', 'mod.rs'));
-    assert.match(text, /Files named mod\.rs do exist below it: .*src\/gateway\/mod\.rs/);
+  it('points at a same-name sibling in a different case', () => {
+    const missing = join(root, 'case', 'data.json');
+    const text = withMissingStat(missing, () => describeMissingRead(missing, root));
+    assert.match(text, /same letters in a different case/);
+    assert.match(text, /Data\.json/);
   });
 
-  it('says nothing for a path it cannot reason about', () => {
-    assert.equal(describeMissingRead('relative/missing.rs'), undefined);
-    assert.equal(describeMissingRead(undefined), undefined);
+  it('opens the directory once and never uses readdirSync for the listing and its sibling', () => {
+    const missing = join(root, 'case', 'data.json');
+    const originalOpen = fs.opendirSync;
+    const opens = [];
+    const readdirStub = mock.method(fs, 'readdirSync', () => {
+      throw new Error('readdirSync must not be used');
+    });
+    const openStub = mock.method(fs, 'opendirSync', function (...args) {
+      opens.push(args[0]);
+      return originalOpen.apply(fs, args);
+    });
+    try {
+      const text = withMissingStat(missing, () => describeMissingRead(missing, root));
+      assert.match(text, /same letters in a different case/);
+    } finally {
+      openStub.mock.restore();
+      readdirStub.mock.restore();
+    }
+    assert.deepEqual(opens, [join(root, 'case')]);
+  });
+
+  it('does not claim a unique sibling when the directory sample reached its cap', () => {
+    const missing = join(large, 'data.json');
+    const text = withMissingStat(missing, () => describeMissingRead(missing, root));
+    assert.match(text, /listing was bounded/);
+    assert.doesNotMatch(text, /same letters in a different case/);
+  });
+
+  it('answers a relative path through the root', () => {
+    const text = describeMissingRead('src/gateway/other.rs', root);
+    assert.match(text, /gateway/);
+    assert.match(text, /mod\.rs/);
+  });
+
+  it('says nothing when the file exists or the root is unreliable', () => {
+    assert.equal(describeMissingRead(join(root, 'README.md'), root), undefined);
+    assert.equal(describeMissingRead('README.md', undefined), undefined);
+    assert.equal(describeMissingRead('src/gateway/other.rs', undefined), undefined);
+    assert.equal(describeMissingRead(undefined, root), undefined);
+  });
+
+  it('never reads or lists outside the root', () => {
+    assert.equal(describeMissingRead(join(root, 'escape', 'missing.txt'), root), undefined);
+    assert.equal(describeMissingRead(join(root, 'escape', 'private', 'leak.txt'), root), undefined);
+    assert.equal(describeMissingRead('../outside/secret.txt', root), undefined);
+    assert.equal(describeMissingRead(join(outside, 'secret.txt'), root), undefined);
+    const text = String(describeMissingRead('../outside/missing.txt', root));
+    assert.doesNotMatch(text, /secret\.txt|private/);
   });
 });
+
+describe('describeMissingWorkdir', () => {
+  it('explains a missing working directory with nearby entries', () => {
+    const text = describeMissingWorkdir(join(root, 'src', 'gateway', 'missing'), root);
+    assert.match(text, /does not exist/);
+    assert.match(text, /nearest existing directory inside the workspace is/);
+    assert.match(text, /mod\.rs/);
+  });
+
+  it('explains a workdir that exists as a file', () => {
+    const text = describeMissingWorkdir(join(root, 'README.md'), root);
+    assert.match(text, /exists but is not a directory/);
+  });
+
+  it('says nothing for an existing directory or an unsafe path', () => {
+    assert.equal(describeMissingWorkdir(join(root, 'src'), root), undefined);
+    assert.equal(describeMissingWorkdir(join(root, 'escape', 'missing'), root), undefined);
+    assert.equal(describeMissingWorkdir('../outside/missing', root), undefined);
+    assert.equal(describeMissingWorkdir(join(root, 'missing'), undefined), undefined);
+  });
+});
+
 describe('describeReadDirectory', () => {
-  it('names the directory and lists its entries', () => {
-    const text = describeReadDirectory(join(root, 'src'));
+  it('names the directory and its entries', () => {
+    const text = describeReadDirectory(join(root, 'src'), root);
     assert.match(text, /is a directory, not a regular file/);
     assert.match(text, /It holds: gateway\//);
     assert.match(text, /glob/);
   });
 
-  it('says nothing for a regular file', () => {
-    assert.equal(describeReadDirectory(join(root, 'README.md')), undefined);
-  });
-
-  it('resolves a relative path against the workspace root', () => {
-    const text = describeReadDirectory('src', root);
-    assert.match(text, /is a directory/);
-    assert.equal(describeReadDirectory('src'), undefined, 'without a root there is no base');
+  it('says nothing for a file, an outside directory or an unreliable root', () => {
+    assert.equal(describeReadDirectory(join(root, 'README.md'), root), undefined);
+    assert.equal(describeReadDirectory(join(outside, 'private'), root), undefined);
+    assert.equal(describeReadDirectory(join(root, 'escape'), root), undefined);
+    assert.equal(describeReadDirectory(join(root, 'src'), undefined), undefined);
   });
 });
 
-describe('describeMissingWorkdir', () => {
-  it('names the missing directory and what its parent holds', () => {
-    const text = describeMissingWorkdir(join(root, 'src', 'gateway', 'missing'));
+describe('describeMissingSearchPath', () => {
+  it('shows the nearest existing directory without moving the search', () => {
+    const text = describeMissingSearchPath(join(root, 'src', 'gateway', 'nope'), root);
+    assert.match(text, /search path/);
     assert.match(text, /does not exist/);
-    assert.match(text, /workdir/);
-    assert.match(text, /nearest existing directory is .*src\/gateway/);
-    assert.match(text, /mod\.rs, takeover\.rs/);
-    assert.match(text, /Create it in an earlier call/);
+    assert.match(text, /mod\.rs/);
+    assert.match(text, /was not moved to another directory/);
   });
 
-  it('says nothing when the workdir exists', () => {
-    assert.equal(describeMissingWorkdir(join(root, 'src')), undefined);
-  });
-
-  it('names a workdir that exists but is not a directory', () => {
-    const text = describeMissingWorkdir(join(root, 'README.md'));
-    assert.match(text, /not a directory/);
-  });
-
-  it('resolves a relative workdir against the workspace root', () => {
-    const text = describeMissingWorkdir('src/gateway/missing', root);
-    assert.match(text, /does not exist/);
-    assert.equal(describeMissingWorkdir('src/gateway/missing'), undefined, 'without a root there is no base');
+  it('says nothing when the path exists or leaves the root', () => {
+    assert.equal(describeMissingSearchPath(join(root, 'src'), root), undefined);
+    assert.equal(describeMissingSearchPath(join(root, 'escape', 'missing'), root), undefined);
+    assert.equal(describeMissingSearchPath('../outside/missing', root), undefined);
+    assert.equal(describeMissingSearchPath(join(root, 'src'), undefined), undefined);
   });
 });
-describe('clampReadWindow', () => {
-  it('moves an offset past the end back onto the file', () => {
-    const file = join(root, 'src', 'gateway', 'mod.rs');
-    const window = clampReadWindow(file, 74, 10);
-    assert.equal(window.lines, 1);
-    assert.equal(window.offset, 1);
-    assert.match(window.how, /the file has 1 lines/);
+
+describe('describeReadWindow', () => {
+  it('reports the line count and a window ending at the last line', () => {
+    const text = describeReadWindow(join(root, 'lines.txt'), 99, 2, root);
+    assert.match(text, /has 5 lines/);
+    assert.match(text, /offset 99 is past the end/);
+    assert.match(text, /starts at line 4/);
   });
 
-  it('keeps the requested window size when the file is long enough', () => {
-    const file = writeUnder('long.txt', Array.from({ length: 69 }, (_, index) => 'line ' + (index + 1)).join('\n') + '\n');
-    const window = clampReadWindow(file, 74, 50);
-    assert.equal(window.offset, 20, 'the window must still end at the last line');
+  it('clamps the shifted window to line 1 when the limit exceeds the file', () => {
+    const text = describeReadWindow(join(root, 'lines.txt'), 10, 50, root);
+    assert.match(text, /starts at line 1/);
   });
 
-  it('leaves an offset that is inside the file alone', () => {
-    assert.equal(clampReadWindow(join(root, 'long.txt'), 5, 10), undefined);
-  });
-
-  it('says nothing when the file or the offset is unusable', () => {
-    assert.equal(clampReadWindow(join(root, 'absent.rs'), 74, 10), undefined);
-    assert.equal(clampReadWindow(join(root, 'long.txt'), undefined, 10), undefined);
+  it('says nothing for a valid offset, missing file or unsafe root', () => {
+    assert.equal(describeReadWindow(join(root, 'lines.txt'), 1, 2, root), undefined);
+    assert.equal(describeReadWindow(join(root, 'lines.txt'), 5, 2, root), undefined);
+    assert.equal(describeReadWindow(join(root, 'missing.txt'), 99, 2, root), undefined);
+    assert.equal(describeReadWindow('../outside/secret.txt', 99, 2, root), undefined);
+    assert.equal(describeReadWindow(join(root, 'lines.txt'), 99, 2, undefined), undefined);
   });
 });
-describe('normalizePathArg', () => {
-  it('resolves a parent segment that the tool would otherwise have to walk', () => {
-    const spelled = root + '/src/gateway/../gateway/mod.rs';
-    assert.equal(normalizePathArg(spelled).path, root + '/src/gateway/mod.rs');
-  });
 
-  it('refuses to fold past a directory that does not exist', () => {
-    // The tool fails on the missing directory; folding would silently name another path.
-    assert.equal(normalizePathArg(root + '/gone/../README.md'), undefined);
-  });
-
-  it('refuses to fold past a component that is a file', () => {
-    // `README.md/..` is ENOTDIR for the tool and a plain parent for the folded path.
-    assert.equal(normalizePathArg(root + '/README.md/../src'), undefined);
-  });
-
-  it('resolves a doubled slash and a trailing slash', () => {
-    assert.equal(normalizePathArg('/Users//x/a/').path, '/Users/x/a');
-  });
-
-  it('leaves a relative path with parents alone, because its base is not known here', () => {
-    assert.equal(normalizePathArg('../x/./y'), undefined);
-    assert.equal(normalizePathArg('a/../b'), undefined);
-    assert.equal(normalizePathArg('./a//b').path, 'a/b', 'the reducible parts still collapse');
-  });
-
-  it('says nothing about a path that is already normal', () => {
-    assert.equal(normalizePathArg('/Users/x/a.md'), undefined);
-    assert.equal(normalizePathArg('a.md'), undefined);
-    assert.equal(normalizePathArg(undefined), undefined);
-  });
-
-  it('answers a missing relative path in terms of the workspace root', () => {
-    const root = mkdtempSync(join(tmpdir(), 'ptc-rel-'));
-    mkdirSync(join(root, 'pkg'), { recursive: true });
-    writeFileSync(join(root, 'pkg', 'readme.md'), '# x');
-    const described = describeMissingRead('pkg/other.md', root);
-    assert.match(String(described), /pkg/, 'the listing is the resolved directory');
-    assert.match(String(described), /readme\.md/);
-    assert.equal(describeMissingRead('pkg/other.md', undefined), undefined, 'without a root there is no base');
-    // A file that exists needs no repair, and a relative path is only understood through the root.
-    assert.equal(repairReadPath('pkg/readme.md', root), undefined);
-    rmSync(root, { recursive: true, force: true });
+describe('removed repair exports', () => {
+  it('exposes evidence functions only', () => {
+    for (const name of ['repairReadPath', 'repairSearchPath', 'normalizePathArg', 'clampReadWindow', 'findNamed']) {
+      assert.equal(Object.hasOwn(paths, name), false, name);
+    }
+    for (const name of ['describeMissingRead', 'describeMissingWorkdir', 'describeReadDirectory', 'describeMissingSearchPath', 'describeReadWindow']) {
+      assert.equal(typeof paths[name], 'function', name);
+    }
   });
 });

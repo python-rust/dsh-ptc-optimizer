@@ -1,10 +1,12 @@
-# Mounts the guard as its own Loader entry. Both capabilities can be switched
-# off independently from a profile patch, for example:
+# Mounts the optimizer as its own Loader entry. With no config it only adds
+# diagnostics to failed results and changes no call, program, timeout, or permission.
+# Override the row from a profile patch to tune it (a matching override replaces the
+# whole config), for example:
 #
 #   - id: ptc-optimizer
 #     config:
 #       tools: [bash, run_code]
-#       ptcNoArgs: false
+#       recoverEnvironment: true   # opt-in compatibility; default false
 - insert:
     - id: ptc-optimizer
       name: dsh-ptc-optimizer

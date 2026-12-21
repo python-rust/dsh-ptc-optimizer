@@ -9,10 +9,14 @@ marker, and the idempotence handles are kept byte-for-byte: they are load-bearin
 for both PTC program formats, and the shape was validated by that project against
 DSH 0.2.2-rc.x and 0.2.3-alpha.x.
 
-The surrounding `registerPtcNoArgs()` wiring in `lib/index.js` follows that
-project's design (the `tools/execute` rewrite, the at-most-once environment
-initializer registration, and the never-fail-the-call failure handling) adapted to
-this plugin's structure, logging prefix, and tests.
+The local integration follows that project's at-most-once environment-initializer approach,
+adapted to this plugin's structure, logging prefix, and tests. It now lives in `lib/runtime.js`
+rather than `lib/index.js`: when `ptcNoArgs` is enabled on a TypeScript `scoped-repl` runtime, it
+imports `ENVIRONMENT_INITIALIZER` from `lib/ptc-noargs.js`, attempts registration once per
+runtime provider through the runtime's `registerEnvironmentInitializer` seam, and keeps the
+returned disposer for unload or provider replacement. Unsupported runtimes and registration
+failures log a warning and skip. The plugin no longer prepends preludes to programs or uses the old
+`tools/execute` rewrite; the copied prelude texts remain in `lib/ptc-noargs.js` byte-for-byte.
 
 MIT License — Copyright (c) 2026 TLEWA
 

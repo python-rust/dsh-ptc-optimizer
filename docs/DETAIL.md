@@ -1,1 +1,1 @@
-![A PTC program with a broken call on the left is repaired into a valid call on the right.](preview.svg)
+![A PTC program with a failing call on the left and the same call corrected on the right, illustrating a change the plugin can suggest.](preview.svg)

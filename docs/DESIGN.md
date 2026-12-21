@@ -1,517 +1,469 @@
 # Design notes
 
-This document records the implementation and the reasoning behind its safety checks. It
-is aimed at contributors; user-facing behavior and installation are covered in the
-[README](../README.md). References to DSH source files and internals were taken from
-DSH 0.3.0-rc.x.
+This document records the current implementation and the reasoning behind its safety checks. It
+is aimed at contributors; user-facing behavior, installation, and migration are covered in the
+[README](../README.md). References to DSH internals describe the target host, DSH 0.3.0-rc.4.
 
-### What a repair must survive
+By default the plugin modifies nothing before execution and retries nothing: it only diagnoses
+settled failures. Every optional capability that touches execution lives in an explicit
+compatibility layer with an off-by-default switch.
 
-Every repair runs inside a hook, so a second rule applies on top of provability: the hook
-may never be the reason a call fails, and it may never turn a failure into a success. A
-listener that does not own the decision resumes the chain exactly once, outside its own
-`try`, because a second resume throws an error that replaces the real failure.
+### What a diagnostic must survive
 
-- A failure that is annotated keeps its `info`, and its message loses the `Error: `
-  envelope the content block carries, because the pipeline rebuilds the message verbatim.
-- A path is only normalised when the normal form names the same file. Folding `..` across
-  a symbolic link does not: the kernel resolves the link first and its parent second.
-- A learned bound comes from a validator message about a field the schema declares as a
-  number. Any other text is just text, and a bound that was never real silently truncates.
-- A per-call entry is retired on every outcome, including the rejections this plugin throws
-  itself, because a thrown rejection ends in a final result and never reaches post-execute.
- - The deadline patch is restored by ownership, not by function identity: a service exposes
-  method properties through a proxy, so an installed function is never `===` to the one read
-  back, and an identity check either leaks the patch or restores nothing. The patch is written
-  to the provider behind the proxy and taken off with `delete`, so the prototype method is
-  visible again instead of a shim chain growing by one hop per reload.
+Every diagnostic runs inside a hook, so one rule sits above everything else: the hook may never be
+the reason a call fails, and it may never turn a failure into a success.
 
-A set of failures that kill a PTC-mode tool call before it does any work: escalation
-arguments that cannot widen, an omitted binding argument, a program that does not parse,
-argument shapes the tool's schema rejects, anchors and paths that do not match the disk,
-an out-of-range read window, shell expansions inside a template literal, and a program
-killed by its deadline while a human is still answering. Each one is a separate hook and
-can be switched off. The order is deliberate: repair what can be proven, and report with
-evidence only what cannot.
+- A listener that does not own the decision resumes the chain exactly once. A diagnostic exception
+  is logged as a warning and the original decision is returned unchanged.
+- A failed result keeps its failure state, its `info`, and its original content. The plugin adds
+  one text block carrying the diagnostic marker; non-text blocks stay in place, and the failure
+  message is never rebuilt from `error.message` when the original content was emptied or replaced.
+- A later post-execute decision is authoritative. A downstream block, replaced failure content, or
+  replaced success value passes through without an injected diagnostic, and an existing marker is
+  never duplicated.
+- Nothing is written to disk, no real log is recorded, and no cross-call state is learned. The
+  runtime compatibility layer keeps only the patches and initializer it owns.
 
-## 1. Escalation arguments that cannot widen
+## 1. Default is diagnosis only
 
-DSH validates `sandbox_permissions` / `justification` at execution time. A request
-naming the call's own mode or a narrower one is not an escalation, and a
-justification without a request drives nothing, so both are refused:
+`lib/index.js` registers one `tools/post-execute` listener when no compatibility switch is on. It
+reads the settled result and the call arguments, and never mutates `exec`, its arguments, the
+program, a tool definition, permissions, a timeout, or a signal. There is no `tools/pre-execute`
+hook, no `tools/execute` hook, no pre-flight rejection, no injection of a program prelude, and no
+retry. A successful call is left untouched except for the recovery marker described below.
 
-```
-Error: sandbox escalation to "workspace-write" is not strictly wider than this call's current "danger-full-access" mode
-Error: invalid justification: expected a non-empty sentence
-```
+This boundary follows the host, not a preference for smaller patches. DSH 0.3.0-rc.4's
+`PreToolDecision` excludes input rewriting, and `tools/execute` expects a replacement of
+`signal` only. `exec.arguments` is mutable in the current scheduler, but that mutability is not
+a stable API. Rewrites that depended on it could change intent: mapping positional arguments,
+dropping fields, clamping a number, moving a read window, or rewriting a syntax shape all prove
+something syntactic, and none proves what the caller meant. A rejected call with exact evidence
+keeps the decision with the caller; a silently changed call can succeed with the wrong effect.
 
-The plugin listens on `tools/pre-execute`, compares the requested mode with the
-policy that applies to that exact call, and removes the pair when it cannot widen
-anything. A request that really widens — and carries a reason — stays untouched, so
-DSH's own approval flow remains in charge. A pair whose justification is blank is
-removed at any mode: none of the enforcing families can grant it, and the PTC
-transport validates the pair before its own same-mode shortcut.
+Earlier releases rewrote calls before dispatch. Those automatic rewrites are removed from the
+default path; the opt-in compatibility switches in section 5 cover only the bounded runtime
+cases they name. Tests were migrated to assert the opposite where it matters: valid arguments stay
+untouched, failures stay failures, and only evidence is added.
 
-## 2. A binding call with no argument
+### Transport of a failure diagnostic
 
-`tools.job_list()` or `tools.job_list(undefined)` has no lossless JSON snapshot, so
-the worker rejects it before the host sees the call:
+When a failed result reaches the listener, the plugin accepts it only while every condition holds:
+the result has no `meta`, the decision is still `accept`, it does not replace `content` or
+`value`, the result still has text content, and neither the content nor `error.message` already
+carries a valid marker. A blocking decision drops `result.meta`, so a failed result that carries
+metadata is passed through untouched even when that costs the diagnostic. Then
+`diagnoseFailure` returns at most one structured diagnosis, `renderDiagnostic` turns it into one
+marker line, and the listener returns a `block` decision. The host rebuilds a blocked failure's
+message from `feedback` verbatim, so the original blocks are kept in order (the leading
+`Error: ` envelope is removed only from the first non-empty text block; earlier whitespace-only
+blocks stay as they are) with one diagnostic text block appended. The result's `info` identity is
+preserved and result and decision `additionalContexts` are merged, because the host keeps only
+contexts on the blocking decision itself. A failed call that really released its retained
+environment but has no matching diagnosis still gets one `runtime/suggested` release note; with a
+matching suggestion or candidate, the release note is appended inside that same marker.
 
-```
-binding arguments must be lossless JSON
-```
+A success receives a diagnostic only for a real runtime recovery: the listener appends the
+`runtime/recovered` marker as a text block when the compatibility layer recorded that exact call
+and the downstream decision left the result's content in effect. A replaced value, replaced
+content, or block decision is passed through untouched.
 
-On `tools/execute` the execution copy of a `run_code` program gets a one-line
-prelude that clones the `tools` namespace and fills an omitted or `undefined` first
-argument with `{}`. The model-visible code, the session log, and the frozen caller
-object keep the original text. Two program formats need two preludes —
-`function-body` allows a bare assignment, while `scoped-repl` reinstalls a fresh,
-non-writable `tools` namespace before every program and needs `Object.defineProperty`.
+### Recovery bookkeeping
 
-## 3. A program that cannot be parsed
+`lib/runtime.js` records a recovered root `run_code` execution in a `WeakSet` keyed by the exact
+`exec` object. `index.js` calls `takeRecovery(exec)` in a `finally` around `next()`, so the flag is
+read and cleared even when the chain throws or another listener replaces the result. Concurrent
+calls for the same agent therefore cannot consume or inherit one another's marker.
 
-When a program does not parse — `{ offset: 1, limit: 83 }` written as
-`{ offset: 1, 83 }` is the common shape — the runtime's strip pass rejects it and the
-whole call reports only `code run failed (exception): Expected a semicolon`, with no
-position, because `node:module`'s `stripTypeScriptTypes` does not report one.
+## 2. Diagnostic markers
 
-The plugin runs the same function inside the same wrapper the runtime uses
-(`async function __dsh_program__() { … }`) before dispatch. The wrapper matters — a
-function body may use a top-level `return`, and a bare strip would reject it wrongly.
-
-A program it can prove a repair for is repaired and dispatched, because a verified fix
-costs the model nothing, while a rejection costs a round trip. The repair is the same
-mechanism the locator uses: rewrite every instance of one shape that is invalid in
-every context, and keep the result only when the stripper accepts it. So the code that
-runs parses by construction and differs from the sent text only where the shape was.
-The result then says what changed, at which line, and that only a separator or a
-placeholder property name was inserted — the repair is syntactically proven, not
-semantically verified. A program with no provable repair is rejected and never
-dispatched.
-
-The rejection also locates the spot. Without a parser, the locator looks for shapes
-that are invalid in every context: a literal straight after another literal, a bare
-value after a comma inside braces, a string that stops at an unescaped quote. It
-repairs every instance of one such shape and asks the stripper again, so the reported
-line is only claimed when that repair makes the whole program parse — a wrong reading
-is never reported. A shape is named without being repaired when the repair would have to
-invent data: a bare value in an object literal gets a position but no property name,
-because `{ key: "a", "b" }` repaired with a placeholder becomes duplicate keys and the
-first value disappears. When the repair leaves another error, a shape that is certainly
-invalid is still named (with the note that more errors follow) up to two instances,
-because a program full of the same suspicious shape is more likely a scanner artifact
-than a finding. A rejection whose shape is unknown keeps the generic guidance: a
-guess at a line number costs more than it saves.
-
-One template literal whose boundary is off by one escape — the author wrote `` \` `` where
-the literal was meant to close, or a bare `` ` `` where text was meant to continue — makes
-the rest of the file prose, and the stripper then complains about whatever it met first
-(`Expected ',', got 'async'`, `Unexpected character '：'`). The repair is a single character:
-flip the backslash before one backtick. The plugin tries each one and keeps the result only
-when exactly one of them makes the whole program parse; when two or more do, the program
-does not say which boundary was meant, so nothing is rewritten and the failure names both
-candidate lines instead (it applies to `locateProblem` and the rendered message alike).
-The escape is removed as often as added, so `applyAll` can delete the character an instance
-points at, and a repair that removes one says so in its note.
-
-Some failures still have no shape to recognise. For those the plugin falls back to a
-removal proof: it drops lines one at a time and asks the stripper again, so a line whose
-absence makes the whole program parse is named without any understanding of the syntax. The
-report says the evidence is about removal, not about the fix, and prints no caret because no
-column was narrowed. The scan is bounded (260 lines) and only runs on a rejection no reading
-explained.
-
-Two more readings are proved by re-parsing rather than by shape, and both are applied only
-when exactly one edit makes the whole program parse. A closer that does not match the
-delimiter around it (`[a, b}`) is tried with each of the other two closers; a comma directly
-before `)` — legal in a call argument list, illegal in a `for` head or a parenthesised
-expression — is deleted. When neither has a single proven edit, the position is named and
-nothing is changed.
-
-A template literal that is never closed has the mirror shape: `` `cmd …" `` — the author's
-fingers typed the string's quote where the template's backtick belonged — reads as one
-unterminated template and the stripper reports no position. The repair is again one character,
-proved by re-parsing over the first few quotes after the opening backtick; where a later
-string would also close the template, both readings parse and nothing is rewritten.
-
-The last reading is the opposite mistake: a string broken across lines. `"…` closed by the quote
-at the end of its line reads the following lines as code, and the parser then complains about
-the first token it meets (`Expected ',', got 'const'`) with no position. The evidence is an
-escape sequence where no string is open — text such as `require(\"fs\")` cannot be read at all
-— so the line is named. Nothing is rewritten: the text does not say where the string was
-meant to close, and a missing quote has to be added.
-
-Every reading is proved by applying it and re-parsing, and applying a reading rebuilds the
-whole program once per instance — so a program with thousands of instances costs quadratic
-copies. Measured: a 400 KB program holding 5120 quote candidates copied two gigabytes and held
-the event loop for 6.8 seconds. The budget (`REPAIR_WORK`, 24 MiB of copying) is the same idea
-as `BOUNDARY_WORK` and `SCAN_BYTES`: past it the reading is reported, never proved.
-
-When none of those readings applies and the stripper still refuses the program without a
-position, one count is left that cannot be wrong: the unescaped `"` on each line, outside
-comments, templates and single-quoted strings. Pairing means an even number, so a program whose
-only odd line is line 35 has one string there that never opened or never closed — which is
-where the edit went wrong. The count names the line and quotes it; the fix stays with the
-author, because an even count elsewhere says nothing about which quote is the leftover one.
-
-A second shape has the same character: shell parameter expansion inside a template
-literal. `${var#prefix}` reaches JavaScript as an interpolation whose expression contains
-`#`, which no expression allows, so the whole program fails with `Unexpected token `#`.`
-`Expected `}`` — usually far from the real line. Escaping the `$` is the repair, but only
-for a substitution the shell would expand: `${name}`, `${name#…}`, `${name%…}`, `${name/…}`,
-`${name:…}` and an indexed form of those. A substitution that is a broken expression but
-not one of those — `${price +}`, `${a b}`, `${foo.}` — is a typo in JavaScript, and escaping
-it would run a program that prints the text instead: those are reported, never rewritten.
-## 4. A program that blocks on a human, an answer, or a peer
-
-`run_code` carries an elapsed budget (120 s by default, capped by the deployment), and
-several kinds of nested call block instead of spending it: `ask_user_question` waits for
-the user, `wait_agent` waits for new input, `trellis_wait` (dsh-trellis) waits for a
-subagent run, and an escalation request (`sandbox_permissions` + `justification`) on a
-nested shell or file call waits for the user's approval. The budget wins:
+`lib/diagnostics.js` is the single codec shared by the plugin and the developer scanner. A rendered
+diagnostic is one line:
 
 ```
-Error: code run failed (timeout): execution timed out during execution (120000ms); retained variables were preserved
+[ptc-diag v1 <category>/<action>] <message>
 ```
 
-The question is lost, and so is its answer — while native mode has no such budget
-and simply waits. The runtime contract already supports the native behaviour:
-`PtcRunRequest.timeoutMs` accepts `null` for "no deadline", and the node provider
-installs no timer at all when `spec.timeoutMs === null`. The tool's argument
-validation only lets a model pass a positive number, so the null never reaches the
-provider through `run_code`.
+The marker carries only the format version, category, and action; it never carries an argument,
+program text, path, or file content. Messages are normalized to one line (control characters and
+newlines become spaces), trimmed, and capped at 480 code points before an ellipsis is appended,
+so a message cannot fabricate a second marker line. Categories and actions are closed sets:
 
-The plugin wraps the provider's `resolve()` — the step that turns a request into a
-run spec — and resolves a program that references an interactive tool with no
-deadline. Every other field is passed through, a spec that is already unbounded is
-left alone, and a provider that rejects still throws its own error. The wrapper is
-installed once per runtime service, marked so a reload never stacks a second one,
-and restored when the plugin unloads.
+| Category | Allowed actions | Meaning |
+| --- | --- | --- |
+| `arguments` | `suggested`, `candidate` | Argument validation or a tool argument limit. |
+| `syntax` | `suggested`, `candidate` | A program that failed to parse. |
+| `path` | `suggested` | Path and directory evidence. |
+| `anchor` | `suggested` | Edit anchor mismatch or ambiguity. |
+| `runtime` | `suggested`, `recovered` | Runtime state or a real environment recovery. |
+| `usage` | `suggested` | PTC usage and tool-shape guidance. |
 
-The check has to happen when the program is resolved, before it runs, so no "a wait is
-pending right now" signal exists yet. It looks at the program text with strings,
-template literals, and comments blanked. A wait is recognised from a call shape
-(`tools.ask_user_question(...)` or an alias call `ask_user_question(...)`), the qualified
-reference used to bind an alias (`tools.ask_user_question`), an approval field being set,
-or a blocking field with a value that can wait that long. Switching
-`unboundedInteractive` off restores the plain budget; `interactiveTools`,
-`approvalFields`, and `blockingFields` decide what counts as waiting.
+The three actions mean distinct things:
 
-`wait_agent` carries a second timer of its own. Its `timeout_ms` defaults to 30 s and
-accepts 10 s through 1 h; when it fires the tool resolves `{ timedOut: true }` instead
-of aborting, so lifting the program deadline alone still returns control while the
-child is working. The plugin wraps the wait_agent definition a program dispatch
-resolved: while that call resolves `{ timedOut: true }`, it can re-enter the official
-execute. The official body keeps owning each attempt's inbox subscription, caller
-signal, caller disposal, and plugin-unload rejection; new input ends an attempt with
-`{ timedOut: false }`. The recorded arguments and `timeout_ms` stay
-untouched. A wait outside a program (no program parent) keeps the ordinary timeout.
+- `suggested` is advice. Nothing was changed or executed.
+- `candidate` is a shadow candidate that was not executed. It exists only for `arguments` (the
+  converted arguments pass a complete schema validator) and `syntax` (an edit makes the whole
+  program re-parse). It names a change the caller can make.
+- `recovered` exists only for `runtime` and only when an opt-in setting actually released a
+  retained environment, retried the call once, the retried run resolved without throwing, and the
+  tool result was a success. It reports the runtime recovery, not that the business goal was
+  reached. A failed retry never gets `recovered`: its single diagnosis, if any, carries
+  ` Environment released; variables lost.`, or a `runtime/suggested` note stands alone.
 
-Re-entering without another subagent is unsafe: queued next-turn input cannot end the
-official next-step wait either, so the current turn could never finish. The wrapper
-therefore re-enters only while the caller's tree still has a live subagent activation.
-It reads `ctx.get('subagents').capacityOf(caller)`: the count includes starting, resident,
-stopping, and external child slots, while the tree root consumes none. A child caller's
-own slot is subtracted because it cannot wake itself. When no other live subagent
-remains, or the service or lookup is unavailable, the wrapper returns the official
-`{ timedOut: true }` result instead of re-entering.
+`parseDiagnostic(text)` accepts a marker only at the start of a line, checks the strict version,
+category, action, and category/action combination, and returns the first valid `{ category, action }`.
+Indented or mid-line bracket text, wrong versions, unknown names, and extra suffixes are rejected.
+The plugin uses it to avoid adding a second marker when content or an error message already carries
+one.
 
-The wrapper is active when `unboundedInteractive` is on and `interactiveTools` still
-names `wait_agent`; unloading the plugin stops an in-flight loop after its current
-attempt and restores the definition it wrapped. A read-only definition is left on the
-official behavior with a warning rather than failing the call.
+`parseDiagnosticBlock(content)` is the scanner's stricter reader for the block the plugin appends.
+Only the final content block counts, and only in the exact appended form: a leading newline, a
+complete allowed marker, one space, and a non-empty single-line advice with no leading, trailing, or
+control whitespace. Marker-looking lines in raw tool output, a marker block that is not last, a
+marker-only block, and a nested error forwarded as one text body do not count. Both parsers share
+the same category, action, and combination sets.
 
-An explicit call budget counts the same way. `timeoutMs: 600000` on a nested shell
-command, or `wait: true` on a blocking read, is the author naming a ceiling at least
-as long as the program default; resolving the program with no deadline lets the call
-reach its own timeout instead of being preempted at 120 s. A budget equal to the
-program's counts too: the program timer starts first (the nested call is dispatched
-after the program begins), so it fires first and aborts the call — `dsh-tool-bash`
-treats a caller abort as `tool call aborted` and kills the job, while without the
-program timer its default `promoteOnTimeout` would have left the still-running
-command as a background job and returned its id. The budget compared is the one this
-`resolve()` would enforce (`run_code`'s own `timeoutMs`, else the provider default);
-only a shorter call budget keeps that program deadline. `wait: false` and a bare
-reference do not match, because the value is part of the shape.
+## 3. Configuration and compatibility switches
 
-The scoped-repl prelude is concatenated in front of the program without a newline, so
-the program's first line reads `/* dsh-ptc-noargs */ (()=>{…})();const a = await
-tools.trellis_wait(...)`. A line filter that drops comment lines would drop that whole
-line and make the call invisible. Block comments are stripped before the line filter
-instead; the prelude text is a verbatim third-party artifact, so the correction belongs
-on the matching side.
+`resolveConfig` keeps the historical keys, types, defaults for analysis, and `TypeError` checks.
+The switches now split cleanly between analysis and execution:
 
-An install attempt that finds no `resolve` (for example while the runtime service is
-between lifetimes) returns nothing and leaves the slot open, so the next program
-retries instead of running forever on the plain budget.
+| Key | Default | Effect |
+| --- | --- | --- |
+| `tools` | `["bash", "pwsh", "write", "edit", "run_code"]` | Which tools' escalation failures receive advice; also gates escalation hints. No permission change. |
+| `argRepair` | `true` | Argument diagnosis, local path/anchor evidence, and argument/anchor hints. No rewrite. |
+| `syntaxCheck` | `true` | Parse a failed `run_code` program after the failure. No pre-flight parse. |
+| `syntaxRepair` | `true` | With `syntaxCheck`, include a verified syntax candidate. Never applied. |
+| `ptcNoArgs` | `false` | Opt-in compatibility: scoped-repl environment initializer. |
+| `unboundedInteractive` | `false` | Opt-in compatibility: bounded budget raise for a direct interactive first call. |
+| `recoverEnvironment` | `false` | Opt-in compatibility: exact-conflict environment release and one retry. |
+| `interactiveTools` | `["ask_user_question", "wait_agent", "trellis_wait"]` | Tools recognized by `unboundedInteractive`. |
+| `blockingFields`, `approvalFields` | old defaults | Accepted for configuration compatibility; the bounded policy never reads argument fields. |
 
+Every compatibility switch stays false by default and is installed only in `lib/runtime.js`. An
+old configuration with `true` values parses, but it triggers only the narrow compatibility
+behavior described below; no switch restores an automatic rewrite.
 
-## 5. Arguments the tool's own schema rejects
+## 4. Argument diagnosis and failure evidence
 
-`limit must be less than or equal to 2000`, `offset must be a number`, a positional
-`tools.read("a.ts")`, or the `null`/`undefined` argument that reaches the host as a
-non-object — each one is a call that never did any work, and each one is repairable
-from the definition the tool registered. On `tools/pre-execute` the plugin reads that
-definition and:
+`lib/advice.js` implements the synchronous `diagnoseFailure(ctx, exec, result, config)`. It
+returns `undefined` for a success, for text that already has a marker, for a structured refusal,
+or when no shape matches. A structured refusal — approval, abort/cancellation, permission/denied,
+unavailable/unsupported, auto-review, or host rejection unless the same identity names validation
+— takes priority over message text, so argument- or path-shaped prose cannot override it. Without
+a structured refusal identity, leading abort/cancel text still suppresses diagnosis and refusal
+text still suppresses local evidence. Otherwise the remaining failure selects exactly one
+diagnosis in a fixed order:
 
-- maps positional values onto the declared properties, required ones first — but only
-  when at most one property is required. `bash` declares `description` before `command`
-  and requires both, so `bash("ls -la", "list files")` has no recoverable order and is
-  left for the schema to reject rather than run `list files` as the command;
-- coerces a value to the declared type (`offset: "2"`, `multi_select: "true"`);
-- clamps a number to a declared `minimum` / `maximum`;
-- moves a value supplied under the known alias `text` onto a required string property named
-  `content` when the schema declares no `text` property. The only pair is `text` → `content`;
-  a tool that declares both, makes `content` optional, or uses another name is left alone.
+1. **Argument validation.** When `argRepair` is on and no structured refusal applies, a host
+   validation rejection (`INVALID_ARGS`, or `invalid arguments:` without a structured refusal)
+   leads to `diagnoseArguments` on the call's schema.
+2. **Program syntax.** When `syntaxCheck` is on and the call is `run_code`, a known TypeScript
+   runtime with a supported format (`function-body`, `repl`, `script`, `scoped-repl`) re-parses
+   the original code after any non-refused, code-bearing failure; an actual parse failure is
+   required, so a valid program that failed at runtime (for example `JSON.parse`) gets no syntax
+   diagnosis. An unknown language or an unsupported/missing format gets only a generic suggestion
+   with no location or candidate, and only for an explicit syntax-error signal such as
+   `code run failed (syntax error)` or `ERR_INVALID_TYPESCRIPT_SYNTAX`; a different named
+   language gets no syntax diagnosis. Programs over 256 KiB (UTF-8 bytes) are not handed to
+   parsing, location, or program-based hints; text-only hints can still run.
+3. **Local path and anchor evidence.** When `argRepair` is on, only local tools `read`, `edit`,
+   `grep`, `glob`, and `bash` can read bounded local evidence, and only when `exec.host` is
+   undefined and the DSH sandbox policy reports a workspace root. A remote-host call, an unknown
+   tool or failure shape, and a refusal skip local evidence before the root check; a reported root
+   is verified before any target path, and without a reliable root the answer stays generic.
+4. **Usage hints.** `hintForFailure` covers the remaining recognizable shapes.
 
-Argument text that failed to parse is kept by the pipeline as the raw string. It is never
-read as a positional value: `{"pattern": "foo",}` mapped onto `pattern` would search for
-that literal and could succeed with no matches, so it reaches the schema error instead.
+### Arguments
 
-A call that already matches its schema is never rewritten, and every change is noted in
-the result.
-A cap the schema does not declare — `read`'s line limit comes from configuration, not
-from the schema — cannot be applied before the first rejection without guessing. So
-the plugin learns it from the tool's own message (`limit must be less than or equal to
-2000`) on `tools/post-execute` and clamps from the next call on; the first attempt of
-a session still reports the tool's error.
+`lib/arguments.js` exports `diagnoseArguments(definition, args, validate?)` and the optional
+`hostValidator`. It never rewrites `args` and never executes a candidate.
 
-## 6. A read path that does not exist
+- The schema comes from `exec.definition` or `exec.schema`, then `ctx.tools.get` (under the PTC root
+  the registry holds only `run_code`, so the call's own definition is the honest source).
+- Inspection is top-level only and requires a simple object-rooted schema: the root may use only
+  `type` (which must be `object`), `properties`, `required`, `additionalProperties`, `title`,
+  `description`, `default`, and `examples`. A complex or unrecognized root schema (`$ref`,
+  `nullable`, `anyOf`, `oneOf`, `allOf`, `patternProperties`, and similar members) is declined
+  entirely, including suggestions. Within that simple root, exotic field shapes are skipped by
+  fallback suggestions and left to the host validator; nested values are likewise left to it.
+  Conservative fallback suggestions cover a non-object argument value, missing required top-level
+  fields, undeclared fields under `additionalProperties: false` without those structures, and
+  direct scalar type conflicts. Messages name fields and expected types, never supplied values,
+  and are truncated safely on Unicode code points.
+- A complete validator is required to claim a candidate. The plugin loads the host's
+  `assertSupportedJsonSchema` and `validateJsonSchemaValue` synchronously from a trusted absolute
+  host anchor: `DSH_INSTALL_DIR` or the Desktop `resourcesPath/app.asar/.../@deepseek-ai/dsh`. It
+  never searches the working directory or its own `node_modules`. A caller may inject its own
+  synchronous validator. Without one, `hostValidator` is undefined and candidates are never
+  produced, including when a non-Desktop installation exposes no trusted anchor.
+- A candidate is returned only when the original arguments fail validation, the only differences
+  are lossless conversions of top-level scalar fields (canonical integer text to a `number` or
+  `integer` field, or `"true"`/`"false"` to a `boolean` field), and the complete validator accepts
+  the converted arguments. Integer text must be canonical (no padding, leading zero, plus sign,
+  or fraction), fit a safe integer, and not be negative zero. A validator that throws or returns a
+  non-array is treated as unavailable, never as proof. There is no positional mapping, alias
+  rewrite, dropped field, truncation, clamping, rounding, command inference, or alias-from-message
+  hint.
 
-A missing file is one of the most frequent recoverable failures in a long session.
-What the model needs is not the path it named but the directory that holds it. On
-`tools/pre-execute`, when a `read` path does not exist, the plugin looks in the nearest
-existing directory for an entry with the same name — the wrong-directory case — and reads that file instead, noting
-the substitution in the result. When no such entry exists, the failure stands, but the
-error message carries the listing that resolves it and up to three real files with
-that name found below the directory.
+### Syntax
 
-An anchor that cannot be repaired is still explained. `old_string was not found` says nothing
-about which of the three cases it is — the text is elsewhere in the file, it differs only in
-indentation, or it was never in this version at all — and the model's next move depends on
-which. The first non-blank line of the anchor is the cheap discriminator: count its exact
-occurrences, then its whitespace-trimmed ones, and when there is exactly one, walk forward
-until the file and the anchor disagree and quote both sides of that line. Nothing is
-rewritten: a hint is what a repair could not be.
+`lib/syntax.js` judges only a failed `run_code` program. `syntaxProblem` uses Node's
+`stripTypeScriptTypes` the way the runtime does: a `function-body` program is wrapped in
+`async function __dsh_program__() { … }` (so a top-level `return` is valid), while another format
+is stripped as it stands. On a known TypeScript runtime with a supported format, `advice.js`
+re-parses the original program for any eligible failure and trusts that re-parse, not the error
+text; a program that parses is never given syntax advice.
 
-A rejected `apply_patch` gets the same treatment, for the same reason. Its error quotes
-only the hunk's first old line after `does not match —`, so that line can exist in the file
-while a later old line differs. The note says the old side must be one contiguous block
-after each line's single marker (` ` context, `-` removal, `+` addition), that whitespace and
-Unicode dash/quote/space variants are normalized, and that a file line which itself starts with
-`-` is `-- …` as a removal and ` - …` as context. The patch is never rewritten: which text the
-hunk meant is the caller's to prove by reading the file.
+`locateProblem` recognizes shapes that are invalid in every context and confirms a reading when
+applying it makes the whole program parse; it reports line, column, an explanation, whether more
+errors follow, ambiguity, or a removal-only proof. Without a position it may name the one line
+whose unescaped double quotes pair oddly. When `syntaxRepair` is on, `candidateSyntaxFix` returns
+one repair reading: one edit shape — inserting, replacing, or removing one character or separator
+— applied at one or more places (`applyAll` applies the same shape at each recorded offset), with
+the whole program re-parsed before the candidate is offered. The diagnostic is marked `candidate`
+and says it was not applied or executed; without `syntaxRepair` the location suggestion is
+reported alone. The program text is never changed, and a candidate is never claimed unless the
+re-parse succeeds.
 
-A `TypeError: "<…>" is not a function` is explained when the program text shows the shape.
-The error quotes the whole string — often several KB of program text — so the message itself
-does not name the mistake. Tokenizing the program finds a quoted string or template literal
-directly before another template literal: valid tagged-template syntax, which calls the first
-string. An unescaped backtick inside a long template produces exactly that; the note gives the
-line and column of the second literal and says to escape the backticks that are text. Without
-that adjacency nothing is claimed. The scanner collapses the quoted value to `TypeError: "…`
-so programs that differ only in that text share one signature.
+### Paths and anchors
 
-Two refusals are explained the same way because the tool's own wording points at the wrong
-remedy. `spawn bash ENOENT` means the program or the working directory is missing, and names
-neither; `bash` resolves `workdir` before the command runs, so a command that would create
-its own directory never gets to start. For a local call the plugin stats the named workdir
-(a relative one against the workspace root): when it is missing, the result names it, the
-nearest existing directory and that directory's entries; when it is a file, it says so.
-Remote calls are skipped — the host's own refusal names its directory. And when ripgrep
-rejects a pattern for containing `\n`, its own advice is to enable `--multiline`, which the
-`grep` tool's schema has no flag for; the note says the tool runs without multiline mode and
-that a cross-line match needs a different route (`rg -U` through `bash`, or one-line
-searches). Neither pattern is rewritten.
+`lib/paths.js` and `lib/anchors.js` provide evidence without moving or editing anything. The
+workspace root comes from `sandboxPolicy.resolve(...).workspaceRoot`; it must be an absolute
+existing directory. `resolveLocalPath` refuses paths outside the root, `..` traversal, and
+symlinks that resolve outside, by checking the real path of the nearest existing ancestor. Paths
+are taken only from the call's own `file_path`, `path`, `offset`, `limit`, `old_string`, or
+`workdir`; a path printed in error text is never read.
 
-A read aimed at a directory fails as `not a regular file`, which names neither what the path
-is nor what to call instead. The plugin stats the resolved path; when it is a directory, the
-note says so, lists its entries (the same bounds as the missing-read listing), and points at
-`glob` or a shell `ls`. A non-regular file that is not a directory is left to the tool's own message.
+Evidence is bounded: directory listings sample at most 128 raw entries and quote at most ten
+sorted visible entries, marking a sample that hit the limit as possibly incomplete. A missing
+read or search path names the nearest existing directory and its bounded listing; only a missing
+read can additionally name one case-insensitive sibling, and only when the sample is complete and
+matches exactly one visible regular file. A read path that is a directory lists it; a read offset
+past EOF reports the line count and the start of a same-sized window; a missing workdir names the
+nearest directory; a missing edit anchor reports line-ending normalization, indentation,
+uniqueness, or the first line that differs. When the host names no root or the named root is not
+an absolute existing directory, the plugin checks only that reported root — no target path is
+resolved and no directory is listed — and the result is a generic sentence. Remote-host calls
+(`exec.host !== undefined`), unknown tools or failure shapes, and refusals skip local evidence
+before any root check. File names are escaped before being quoted, and no file is modified.
 
-An MCP tool result in a PTC program is the object `{ content, structuredContent }`, but the
-runtime's `inspect` prints the structured payload directly, so the value looks unwrapped.
-When a program assigned a call to `tools.mcp__…` to a variable and then read a field outside
-`content`/`structuredContent` off that variable while the failure says a property of
-undefined was read, the note names the two envelope fields and the access to correct. Only
-variables assigned from an MCP tool are considered; a different undefined dereference gets
-nothing.
+### Usage hints
 
-## DSH 0.3 notes
+`lib/hints.js` gives at most one hint per failure from the failure text and the sent program.
+The retained shapes include escalation pairs that cannot widen (only when the tool is in
+`tools`), binding calls without a lossless argument, a query list over a tool's per-call cap
+(`arguments`), a job id from another session, a shadowed `tools` binding when the tool is
+registered, ripgrep/Rust regex syntax and the missing multiline flag, JavaScript inline regex
+flags, reading `.stdout` from a non-foreground result, MCP result envelopes, `JSON.parse` receiving
+markup, U+FFFD, or a capped `read` window, bash variables read as JavaScript, `Promise.all` batch
+loss, static imports in a script program, adjacent template literals producing a tagged-template
+`TypeError`, rejected `apply_patch` hunks, a repeated-only `old_string` (`anchor`), and binary
+content refused by `read`. Escalation, no-argument, and patch-hunk advice are `usage`; a repeated
+edit anchor is `anchor`. The `memory_write` alias redirect and every success-time note are gone.
 
-DSH 0.3.0-rc.1 changed three assumptions the plugin relied on.
+## 5. Runtime compatibility layer
 
-`engines.dsh` is a gate, not documentation: `@deepseek-ai/dsh-app-boot` checks it with
-`semver.satisfies(version, range, { includePrerelease: true })`, and `^0.2.3-alpha.2` expands to
-`<0.3.0-0`, which excludes every 0.3 prerelease. A refused bundle is skipped while the profile
-composes, so neither the bundle nor its rows exist and nothing says so in the GUI.
+`lib/runtime.js` exports `installRuntime(ctx, config) => { dispose(), takeRecovery(exec) }`.
+With `ptcNoArgs`, `unboundedInteractive`, and `recoverEnvironment` all false, it returns an inert
+object: it never reads `ctx.get('ptcRuntime')`, registers no hook or initializer, changes no
+definition or timeout, and `takeRecovery` always returns false.
 
-`ctx.tools.get` lost its third argument and gained a root scope: under the PTC root the registry
-holds nothing but `run_code`, so a lookup for a nested call answers undefined. The call itself
-now carries `definition` (and `schema` on transports with only a schema), which describes what
-will actually dispatch — that is the honest source for a schema-driven repair.
+With at least one switch on, it registers one read-only `tools/execute` observer. Before a root
+`run_code` dispatch it ensures the visible runtime provider carries the requested patches,
+releases the previous provider's resources on recomposition, and binds that exact execution in an
+`AsyncLocalStorage` store for recovery and budget scoping. The observer never rewrites `exec`, its
+arguments, or a definition. Any compatibility exception is logged and degraded; it never changes
+the host's spec or blocks diagnostics. `dispose` is asynchronous: it removes the observer, restores
+the patched methods it owns, and releases the initializer.
 
-`runtime.programFormat` is read through a Cordis proxy that re-wraps function-valued properties,
-so a field that reads as a function must be called before it is compared; the format also
-decides which prelude is injected, and a silent mismatch there means the no-argument prelude
-never applies.
+### `recoverEnvironment: true` — release and retry once
 
-The retained-environment recovery in `environment.js` still matches the 0.2 message, which 0.3
-no longer raises. There a mode or workspace change on a live worker disposes it and builds a
-fresh one in the same `run` (`execution.ts:101-104`), so the variables disappear and a program
-that names one fails with `ReferenceError`. The session is not left guessing: disposal notifies
-the owner (`worker.ts:245,263`), and that is what queues the runtime's own
-`fresh persistent PTC environment` reminder. Section 7 has the details; the wrapper stays for
-providers that still refuse the change.
-
-Delivering that text needs a block decision: the PTC executor hands a failed sub-call
-to the program as `new Error(result.error.message)`, so content attached to the
-result is discarded. A `tools/post-execute` block rebuilds the error from the content
-it supplies, which is the only channel a program reads. Successful calls get their
-notes as an extra content block instead.
-
-A job id is session state, not a durable handle: `unknown job <id>` is what a poll returns for
-the id of a job that belonged to an earlier session, or for one whose output was already
-reported. Nothing in the call can be repaired — only a listing says what is live now — so the
-result names `job_list` instead.
-
-One PTC property decides a whole failure class here: a retained environment keeps its **scope**
-between programs, so a program that binds `tools` itself (`const tools = [...]` to describe a
-request, say) leaves that binding in place. Every later program in the session then reads an
-array where the tool object should be, and fails with `tools.bash is not a function` at a line
-that looks correct. The plugin names it both ways round: a program that binds `tools` is told
-so while it still works, and a `tools.x is not a function` failure is explained only when `x`
-is a registered tool — an unknown name fails identically with nothing shadowed, so that case
-stays the caller's own mistake. A relative path is resolved against the
-workspace root before any of this runs, because that is the base the file tools themselves
-use; the repair then only has to decide what to do with the resolved path.
-## 7. A retained environment whose sandbox policy changed
-
-`enter_worktree` and `exit_worktree` move the session's working directory, and a
-persistent PTC environment is bound at launch to the policy resolved then (mode,
-workspace root, session id). What happens to the next `run_code` after a move depends
-on the provider, and the two versions do not look alike.
-
-**0.2** rejected it before any program code ran:
+A provider that still refuses a stale retained environment rejects before any program code runs:
 
 ```
 persistent PTC: release the retained environment before changing its sandbox policy
 ```
 
-The runtime's contract says the caller releases the owner first, but no tool-path
-component did it for a directory change, so every following program failed the same
-way — including the `exit_worktree` call that would have moved the session back. The
-plugin wraps `runtime.run` and answers only that exact rejection: it releases the
-spec's `stateOwner` and runs the same resolved spec once more. Retrying is safe
-because the rejection precedes execution, so no side effect can repeat, and because
-the fresh worker is launched with the call's own policy. The result says the
-environment was released, so a program that referred to a retained variable is not
-surprising when it fails.
+`lib/environment.js` wraps the provider's `run` and acts only when all of these hold: the error is
+exactly `PTC_RUNTIME_CONFLICT` with that exact message; the run belongs to the active root
+`run_code` dispatch (`spec.stateOwner` is the calling agent, and `spec.program` equals
+`exec.arguments.code`); the spec is the object resolved for this dispatch; the run is not aborted;
+the provider reports `retainsState` and exposes `release`; and releasing the owner succeeds. It
+then retries the same resolved spec once. A failed release rethrows the original rejection, and an
+abort during release skips the retry. The recovery flag is recorded only after the retried run's
+promise resolves without throwing; a rejected retry propagates its own error and records no
+recovery. A resolved run that still yields a failed tool result takes the failure path in section
+1: no `recovered` marker, just the loss note. The flag is stored on the exact `exec` and reaches
+the result as described in section 1. DSH 0.3 providers
+usually rebuild the environment themselves and emit `ptc-runtime/state-lost`; this path stays for
+providers that still refuse, and matching the other `PTC_RUNTIME_CONFLICT` message would release
+live state that belongs elsewhere.
 
-**0.3** does not reject. A live worker whose mode or workspace root differs is disposed
-and replaced inside `run` (`execution.ts:101-104`), so the program runs and the
-variables are gone. Not hearing about it, however, is not what happens: disposal runs
-`worker.dispose()` → `terminate()`, and `terminate()` calls `stateLost` when the worker
-had become ready (`worker.ts:245,263`), so `ptc-runtime/state-lost` does fire and the
-registry queues its own `fresh persistent PTC environment` reminder for the next step
-(`ptc.ts:225-227,338`). The idle path — the registry releasing the owner on
-`workspace-root/change` when no program is running (`ptc.ts:769-774`) — goes through the
-same release and therefore the same notification. Verified against 0.3.0-rc.1: entering
-a worktree from a program aborts that program, the next program fails with
-`ReferenceError`, and the reminder arrives.
+### `unboundedInteractive: true` — bounded first call
 
-So the result observer speaks for the cause: a successful `enter_worktree` or
-`exit_worktree` in a session that has run at least one program, under a runtime that
-reports `retainsState`, gains a note saying the environment retired with the root, that
-files and completed external actions are untouched, and that a kept name fails with
-`ReferenceError` until it is rebound. The host's reminder says the environment is fresh
-and says nothing about what retired it; this note names the move. The call that moved the
-root carries it because that is the only call that knows why; a failure is silent because
-nothing moved, and a per-call runtime is silent because nothing could have been lost.
-Against a provider that retains state without reporting loss, the note is also the only
-warning.
+A wait can outlast `run_code`'s default elapsed budget. `lib/deadline.js` wraps the provider's
+`resolve` for the first root `run_code` resolve of a dispatch only, and raises the resolved
+budget only when every condition holds:
 
-The wrapper stays because a provider that still refuses the change needs it, and it
-costs one identity check per run. With the DSH 0.3 provider it cannot fire: the mismatch
-that used to raise is handled inside `run` by disposing the worker, so the message never
-appears. The `recovered` note in the result observer is silent for the same reason.
-Neither should be widened to the message that 0.3 does raise — `... before reusing it
-from another Session` — because that one means the environment belongs to a different
-session, where releasing it would discard another session's live state.
+- the call did not set `timeoutMs` and the resolved spec has a finite numeric budget below the cap;
+- the host reports a reliable positive `runtime.timeout.maxMs` (read as a value or a getter handed
+  back as a function); the applied cap is `min(runtime.timeout.maxMs, 600000)`;
+- the request binds a namespace global (usually `tools`) carrying an own function named by
+  `interactiveTools`, and the call writes that same namespace name;
+- the program is at most 256 Ki UTF-16 code units and its first statement, tokenized from the
+  first 4096 UTF-16 code units, is exactly `await <namespace>.NAME(` or
+  `const|let|var x = await <namespace>.NAME(`. Comments and whitespace before it are skipped.
 
-`PTC_RUNTIME_CONFLICT` alone is not enough: the same code covers "a program is already
-running for this owner", and releasing that owner would abort a live program. The
-message is compared in full, so a reworded rejection is a new signature to analyse
-rather than a silently matching repair. Not retried: a spec without `stateOwner`, an
-already-aborted run, a runtime that does not retain state, and a release that throws
-(the original rejection stands).
+The claim is bound to the active root `run_code` dispatch, the same tracked runtime provider, a
+request whose `program` equals the actual `exec.arguments.code`, and — when the request names a
+`stateOwner` — the dispatch's own agent. A non-matching resolve leaves the claim for the real
+call; a dispatch claims once and stops matching after it settles. Only `timeoutMs` changes, to the
+cap, never to `null`. An explicit `timeoutMs` (including `null`) on the call is preserved even
+when the resolve request omits it (that resolve is still recorded for recovery matching), an
+existing budget at or above the cap is preserved, and a missing cap leaves the spec alone. Later statements, aliases, optional chaining, destructuring, `return`,
+nested or conditional calls, strings, templates, and regexes are never inspected; field keys such as
+`timeoutMs`, `wait`, and `sandbox_permissions` are ordinary arguments. `approvalFields` and
+`blockingFields` remain parseable but the policy never reads them. `wait_agent` and its native
+timeout are never wrapped or changed, and no workflow or nested runtime call is touched. The host's
+own resolved budget is used for the number, so the raise is bounded by the deployment's own limit.
 
-## Why the reserved transport needs its own handling
+### `ptcNoArgs: true` — one initializer per environment
 
-`dsh-sandbox-noop-escalation@0.2.0` fixes the same escalation failure for registered
-tools and can never fix it for `run_code`: it gates on `ctx.tools.get(name, agent)`,
-and `run_code` is a reserved name that the tool registry refuses to register. The
-lookup is always `undefined`, the plugin skips the tool, and PTC-mode calls keep
-failing. This plugin treats the reserved transport as DSH's own escalating tool with
-no definition lookup at all, while keeping the definition check for every other tool.
+The only no-argument compatibility left uses DSH's official scoped-repl
+`registerEnvironmentInitializer` seam with the existing `ENVIRONMENT_INITIALIZER` from
+`lib/ptc-noargs.js`. Registration is attempted once per runtime provider and only when the runtime
+reports `language === 'typescript'`, `programFormat === 'scoped-repl'`, and a registration function
+exists. Unsupported runtimes skip with a warning. The initializer runs before the first program of
+each new environment (a new owner, or a fresh environment after release or process loss); the
+runtime reinstalls a fresh `tools` namespace before every program, so later programs in the same environment are not
+covered, and programs are never rewritten. After the runtime admits its first run it refuses later
+registration, so a late attempt degrades.
+
+The plugin owns the returned disposer. Unloading or disabling the plugin, or replacing the runtime
+provider, calls it; it cancels and drains every admitted run on that runtime and releases all shared
+retained environments, affecting every session and consumer of that provider. If cleanup fails,
+the disposer is kept and retried on the next lifecycle touch, because the provider blocks new
+executions until disposal succeeds. This side effect is why the switch is opt-in and documented in
+the README.
+
+### Lifecycle and shared instances
+
+Every wrapper and observer carries an instance owner token. After unload or provider replacement,
+the retired `resolve` and `run` wrappers and the old `tools/execute` observer stop claiming,
+changing budgets, or restoring methods. Disposing while an initializer release is already in
+progress joins that release instead of starting a second one. When several plugin instances share
+a runtime and one unloads, a surviving instance reinstalls its policy before the next root
+`run_code` dispatch. Every compatibility default stays off.
+
+## 6. Developer scanner and baseline
+
+`tools/scan-ptc-errors.mjs` is a developer-only, read-only scan of local DSH session logs under
+`$DSH_HOME/sessions` (or `~/.dsh/sessions`). It is not in the installed bundle (`tools` and
+`test` are outside `files`) and needs no dependencies. It never writes a file, and
+`tools/ptc-error-baseline.json` is neither read nor written. The old `--init` flag prints the
+migration message and exits without scanning, because aggregation is now computed fresh on each
+run and no baseline is needed.
+
+The scanner selects one log per session: the numerically highest canonical generation
+`session(.vN)?.jsonl(.zstd)?`, preferring plain over zstd on a tie, with a fallback to the newest
+noncanonical `.jsonl*` file. It supports plain JSONL and zstd-compressed JSONL, counts malformed
+lines and corrupt files, and never retains or prints record bodies. Tool results are read from
+the current v4 first-class tool message and from the released v3 wrapper (`role: user`, source kind
+`tool`, one `tool-result` block with a matching `toolCallId`) by extracting the wrapper's own
+content and `isError`. Malformed wrappers, unknown roles, non-boolean `isError` values, and
+unclassifiable rows are counted as malformed and skipped rather than guessed as successes; a
+missing `isError` needs a recognized call identity to use the legacy run_code failure-envelope
+fallback. Tool call pairing accepts DSH 0.3.0-rc.4 result ids (`message.toolCallId` and
+`message.source.callId`) and legacy `message.callId`; conflicting ids leave the result unattributed
+rather than pairing it with the wrong call. Result failures and PTC subcall failures are separate
+streams.
+
+Markers are counted only through `parseDiagnosticBlock` on the plugin-appended final content block;
+raw tool output containing a valid-looking marker line, a nested error forwarded as one text body,
+or a marker on a failed result carrying `recovered` never counts as assisted or recovered. Failures
+are grouped into low-cardinality keys — `marker:<category>/<action>`, `code:<HOST_CODE>`, or
+`unknown` — with bounded group and tool tables (overflow folds into `other` or the unknown tool
+count). Repeats are counted only within one known group (`marker:*` or `code:*`); the `unknown`
+and overflow `other` buckets report no repeats, and repeats are not evidence of retries or a shared
+root cause. Times come from each record's `time`, not file mtimes; `--since N` bounds the scan
+window inclusively and `--assist [hours]` (default 24) reports marker coverage in a second window;
+the assistance denominator is all failures in that window, with recoveries kept out of failure
+counts and the denominator. A `runtime/recovered` marker on a successful call is counted separately
+as a recovery and never enters failure denominators; a failed result is never counted as recovered.
+The `next same-tool call succeeded` figure is a proxy: it pairs a failure with the immediately
+following completion of the same tool in the same source, time window, and session log, and pending
+failures are cleared at each log's end. It is not a measured saving or a success rate. The scanner
+prints only bounded aggregate keys, safe identifier-like tool names in `--verbose`, and counters; it
+never prints raw errors, arguments, session or project names, or path-like tool names. Invalid
+options and a missing sessions directory exit 2; a normal scan, `--help`, and `--init` exit 0. Tests
+use synthetic logs in isolated temporary directories.
+
+## DSH 0.3 notes
+
+`engines.dsh` is a gate, not documentation: `@deepseek-ai/dsh-app-boot` checks it with
+`semver.satisfies(version, range, { includePrerelease: true })`. The bundle declares
+`^0.3.0-rc.1` and targets 0.3.0-rc.4.
+
+The 0.3 host shapes the plugin in three places. `PreToolDecision` excludes an input rewrite and
+`tools/execute` expects only `signal` replacement, so diagnostics read a settled result and the
+compatibility layer patches only runtime provider methods instead of rewriting calls. The tool
+registry under the PTC root holds only `run_code`, so the call's `definition` or `schema` is the
+honest source for schema diagnosis. Cordis service proxies expose getters and method properties in
+ways that can return a function, so `runtime.programFormat`, `runtime.language`,
+`runtime.timeout`, and `retainsState` are read as a value or called when they arrive as functions,
+and runtime patches target the provider behind the proxy, marked by a symbol and restored by
+ownership rather than function identity.
+
+A blocked post-execute decision rebuilds the failed message from its `feedback` blocks, so the
+plugin keeps the original content blocks plus one diagnostic block and preserves the error identity
+and contexts. A failed PTC subcall is turned into `new Error(result.error.message)` by the executor,
+which is why the marker must appear in the content block the model reads. Local path evidence
+resolves the sandbox policy lazily and falls back to generic advice when no reliable workspace root
+is available. DSH 0.3 providers no longer raise the old retained-environment policy conflict; the
+`recoverEnvironment` wrapper stays bounded to that exact rejection for older or alternative
+providers.
 
 ## Limitations
 
-- It never widens access, approves anything, or invents a justification. Its only
-  retry is the one after a stale environment is released (section 7); that rejection
-  precedes execution, so the retry cannot repeat an effect. It rewrites arguments, an
-  execution copy of a program, and a read path; program edits are limited to the
-  syntax shapes listed above.
-- The prelude covers TypeScript programs only. In `function-body` format it costs one
-  line, so user-code line numbers shift by one; `scoped-repl` keeps them.
-- `scoped-repl` requires re-injection per program; the environment initializer covers
-  a retained environment's first program and its registration is best-effort.
-- The environment recovery releases the owner's retained variables; that is the
-  documented cost of a sandbox change, and the result says so. It matches the
-  rejection text exactly, so a reworded message stops the repair until the scanner
-  reports the new signature and the rule is updated.
-- The deadline pass is lexical: a call shape, an alias reference, an approval field, or
-  a blocking field with a long-enough value lifts the program's deadline. Strings,
-  template literals, and comments are blanked first. Turn it off when a hard ceiling
-  matters more than waiting on the user.
-- `timeoutMs: null` is not only "no elapsed budget": the PTC executor derives the nested
-  call allowance from the same field and uses `Infinity` when the deadline is null. That is
-  why the matcher blanks strings, template literals and comments before looking for a call —
-  a false match costs more than a missed wait.
-- A call inside a `${…}` is invisible to the wait matcher: the matcher blanks template
-  literals, so `\`x ${await tools.ask_user_question(…)\`` keeps the plain budget and can die
-  mid-wait. Blanking the whole literal is the conservative reading — the alternative matches
-  text that is not code — and this shape is intentionally not matched.
-- The environment initializer is a runtime-wide singleton whose disposer would drain live
-  environments for every owner, so its disposer is never held: after the plugin is disabled,
-  new environments keep receiving the no-argument prelude until the runtime itself reloads.
-- Argument rewriting works because `exec.arguments` is still mutable when `tools/pre-execute`
-  runs; DSH documents the input as fixed and the decision type excludes a rewrite. A future
-  release that freezes `exec` makes every repair here inert rather than wrong.
-- Ignoring the wait_agent timeout depends on that resolved definition's execute staying
-  writable and on the subagents service reporting `capacityOf` and `rootOf`. A read-only
-  definition logs a warning and keeps the official timeout; a missing service or failed
-  capacity lookup also keeps the official timeout. The program deadline is still lifted
-  as before.
-- The boundary proof is a single-character edit that makes the whole program parse, so it
-  ranks with the other hypotheses: unique evidence only. Two parsable readings are reported,
-  never guessed between.
-- Only escalation fields are recognised as approval waits; any further tool that can
-  block belongs in `interactiveTools` (the default list covers the human question, the
-  agent wait, and dsh-trellis's `trellis_wait`).
-- The syntax pass cannot report a position, because the stripper does not supply one;
-  the line it names comes from the shape, not from the stripper.
-- Schema-driven repairs rely on the definition being readable from `ctx.tools`. A tool
-  registered without a JSON schema keeps its original arguments.
-- A learned cap only applies to the same tool and field, and only after the tool named
-  the bound once.
-- A repaired read path is a guess bounded by "one entry with that name in the nearest
-  existing directory"; the result always says which path was read.
-- Every capability depends on `tools/pre-execute` / `tools/execute` receiving a
-  mutable execution view and on the provider's `resolve()` being wrappable; a
-  stricter upstream makes them skip with a warning.
+- The default path is diagnosis only. A candidate is a proof under a full validator or a full
+  re-parse, not a proof of intent, and it is never applied. An unmarked failure stays unmarked; the
+  plugin cannot prove a diagnosis for every failure.
+- Argument candidates require a complete validator from the DSH installation or an injected one.
+  Without it, only conservative top-level suggestions are emitted and no `arguments` candidate is
+  produced. Nested schemas and unions such as `oneOf` are not guessed at.
+- Syntax advice exists only for a real parse failure on a TypeScript runtime with `syntaxCheck`;
+  with a supported format, a failed call re-parses the original program and the re-parse, not the
+  error text, decides. The reported position comes from known shapes and the stripper's message,
+  not a full parser location. An unknown runtime language or an unsupported or missing format
+  receives only a generic suggestion with no position or candidate, and only for an explicit
+  syntax-error signal; a different named language receives no syntax diagnosis. A candidate
+  exists only when re-parsing the whole program after one verified edit shape applied at one or
+  more places succeeds.
+- Local evidence needs `argRepair`, no remote host (`exec.host` unset), a known local tool and
+  failure shape, and a workspace root reported by DSH. A remote-host call, unknown shape, or
+  refusal skips it. When the reported root is missing or not an existing absolute directory, only
+  that root is checked and the advice stays generic. Directory evidence samples at most 128 raw
+  entries and quotes at most ten sorted visible entries; only a missing read with a complete
+  sample can name one case-insensitive sibling. Paths outside the root, including through
+  symlinks, are refused, and only the call's original path arguments are used.
+- Marker counts and the scanner's next-call figure are proxy metrics. They are not success rates or
+  measured savings, and a recovered marker reports an environment recovery and successful retry,
+  not that the business goal was reached.
+- Compatibility switches are opt-in and narrower than the removed automatic behaviors.
+  `recoverEnvironment` matches only the exact policy rejection in the owning root dispatch and
+  retries once. `unboundedInteractive` recognizes only a strict leading direct call shape, ignores
+  programs over 256 Ki UTF-16 code units and text after the first 4096 UTF-16 code units, and never
+  changes an explicit budget. Its cap is `min(runtime.timeout.maxMs, 600000)` ms.
+  `ptcNoArgs` covers only the first program of each scoped-repl environment, is attempted once per
+  runtime provider, and drains shared runtime state when its disposer runs. Unsupported runtimes
+  log a warning and skip.
+- The scanner depends on the recorded log format; malformed records, corrupt zstd files, and
+  missing session directories are reported or skipped rather than repaired. It never writes the
+  legacy baseline. There is no persistent state, cross-call learning, network request, telemetry, or
+  runtime dependency.
 
 ## Credit
 
-The prelude texts and the environment-initializer design come from
+The scoped-repl initializer text comes from
 [TLEWA/dsh-ptc-noargs](https://github.com/TLEWA/dsh-ptc-noargs) 0.2.1 (MIT); see
 THIRD_PARTY_NOTICES.md.

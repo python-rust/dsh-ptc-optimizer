@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { formatSyntaxRejection, locateProblem, repairSyntax, syntaxProblem, tokenize } from '../lib/syntax.js';
+import * as syntax from '../lib/syntax.js';
+import { candidateSyntaxFix, describeSyntaxFailure, locateProblem, oddQuoteLine, syntaxProblem, tokenize } from '../lib/syntax.js';
+
+const tick = String.fromCharCode(96);
+const bs = String.fromCharCode(92);
+const sq = String.fromCharCode(39);
 
 describe('syntaxProblem', () => {
   it('accepts a program that parses, including a function body with a top-level return', () => {
@@ -11,6 +16,13 @@ describe('syntaxProblem', () => {
   it('reports the stripper message for a malformed object literal', () => {
     assert.match(String(syntaxProblem('const x = { offset: 1, 83 };')), /Expected a semicolon/);
   });
+
+  it('judges a program by the format the runtime will use', () => {
+    assert.equal(syntaxProblem('return 1;', { format: 'script' }), 'Return statement is not allowed here');
+    assert.equal(syntaxProblem('return 1;', { format: 'function-body' }), undefined);
+    assert.equal(syntaxProblem('import fs from "node:fs";', { format: 'script' }), undefined);
+    assert.match(syntaxProblem('import fs from "node:fs";', { format: 'function-body' }) ?? '', /outside of module code/);
+  });
 });
 
 describe('tokenize', () => {
@@ -20,7 +32,7 @@ describe('tokenize', () => {
   });
 
   it('keeps template substitutions opaque', () => {
-    const tokens = tokenize('`x ${ a + "b" } y`');
+    const tokens = tokenize(tick + 'x ${ a + "b" } y' + tick);
     assert.deepEqual(tokens.map(token => token.kind), ['template']);
   });
 });
@@ -45,7 +57,7 @@ describe('locateProblem', () => {
   });
 
   it('names a string that stops at an unescaped quote', () => {
-    const code = 'const c = "grep -n \'x\\|"/v1\' host";';
+    const code = 'const c = "grep -n ' + sq + 'x' + bs + '|"/v1' + sq + ' host";';
     const problem = syntaxProblem(code);
     const located = locateProblem(code, problem);
     assert.ok(located !== undefined, 'the unescaped quote must be located');
@@ -60,48 +72,60 @@ describe('locateProblem', () => {
 
   it('falls back to a removal proof when no shape applies', () => {
     const code = ['const a = 1', 'const b = 2', 'const c = a b'].join('\n');
-    const located = locateProblem(code, 'Expected \',\', got \'ident\'');
+    const located = locateProblem(code, "Expected ',', got 'ident'");
     assert.equal(located.line, 3);
     assert.equal(located.removal, true);
   });
 
   it('stays silent when even a removal proof finds nothing', () => {
-    // One line, so there is no line to drop.
     assert.equal(locateProblem('const x = ;', 'Expression expected'), undefined);
+  });
+
+  it('names the line a removal proof points at in a difficult parse', () => {
+    const broken = ['const text = ' + tick + '第一行 ' + bs + tick + 'ok' + bs + tick + ' 与 ' + tick + '：这里断了', 'const x = 1;'].join('\n');
+    const located = locateProblem(broken, String(syntaxProblem(broken)));
+    assert.equal(located.line, 1);
+    assert.equal(located.removal, true);
+    assert.equal(located.remaining, false);
+  });
+
+  it('does not read an escaped quote inside one line as a stray escape', () => {
+    const code = ['const a = "x ' + bs + '" y";', 'const b = ' + tick + 'p ' + bs + tick + ' q' + tick + ';', 'const c = ;'].join('\n');
+    const located = locateProblem(code, String(syntaxProblem(code)));
+    assert.equal(located.noRepair, undefined, 'a legal escape is not reported as a broken string');
+    assert.equal(located.line, 3);
+    assert.equal(located.removal, true);
   });
 });
 
-describe('repairSyntax', () => {
+describe('candidateSyntaxFix', () => {
   it('repairs adjacent literals and proves the repair', () => {
     const code = ['const lines = [', '  "a"', '  "b"', '];'].join('\n');
-    const repaired = repairSyntax(code, String(syntaxProblem(code)));
-    assert.equal(syntaxProblem(repaired.code), undefined, 'the repaired program must parse');
+    const repaired = candidateSyntaxFix(code, String(syntaxProblem(code)));
+    assert.equal(syntaxProblem(repaired.candidate), undefined, 'the repaired program must parse');
     assert.equal(repaired.count, 1);
     assert.equal(repaired.line, 2);
     assert.match(repaired.explanation, /two literals/);
   });
 
   it('closes a template literal that was ended with a quote', () => {
-    const code = 'const r = await tools.bash({ description: "d", command: `cd /x && ls", x: 1 });';
-    const repaired = repairSyntax(code, String(syntaxProblem(code)));
-    assert.equal(repaired.replacedWith, '`', 'the quote becomes the backtick it was meant to be');
-    assert.equal(syntaxProblem(repaired.code), undefined);
+    const code = 'const r = await tools.bash({ description: "d", command: ' + tick + 'cd /x && ls", x: 1 });';
+    const repaired = candidateSyntaxFix(code, String(syntaxProblem(code)));
+    assert.equal(repaired.replacedWith, tick, 'the quote becomes the backtick it was meant to be');
+    assert.equal(syntaxProblem(repaired.candidate), undefined);
   });
 
   it('refuses an unterminated template that another quote would also close', () => {
-    // Where a later string closes the template, replacing either quote parses: the program does
-    // not say which one the author meant, so nothing is rewritten.
-    const code = 'const r = await tools.bash({ command: `cd /x", description: "d" });';
-    assert.equal(repairSyntax(code, String(syntaxProblem(code))), undefined);
+    const code = 'const r = await tools.bash({ command: ' + tick + 'cd /x", description: "d" });';
+    assert.equal(candidateSyntaxFix(code, String(syntaxProblem(code))), undefined);
     const located = locateProblem(code, String(syntaxProblem(code)));
     assert.equal(located.noRepair, true);
   });
 
   it('names an unterminated template it cannot complete', () => {
-    // The statement is truncated too, so no single character closes it.
-    const code = 'const r = await tools.bash({ command: `cd /x && ls"';
+    const code = 'const r = await tools.bash({ command: ' + tick + 'cd /x && ls"';
     const problem = String(syntaxProblem(code));
-    assert.equal(repairSyntax(code, problem), undefined);
+    assert.equal(candidateSyntaxFix(code, problem), undefined);
     const located = locateProblem(code, problem);
     assert.equal(located.noRepair, true);
     assert.match(located.explanation, /never closed/);
@@ -109,15 +133,15 @@ describe('repairSyntax', () => {
 
   it('closes a mismatched delimiter when exactly one closer parses', () => {
     const code = ['const impl = [', ' ["a.md","note"},', ' ["b.md","note"],', '];'].join('\n');
-    const repaired = repairSyntax(code, String(syntaxProblem(code)));
-    assert.equal(repaired.code, ['const impl = [', ' ["a.md","note"],', ' ["b.md","note"],', '];'].join('\n'));
-    assert.equal(syntaxProblem(repaired.code), undefined);
+    const repaired = candidateSyntaxFix(code, String(syntaxProblem(code)));
+    assert.equal(repaired.candidate, ['const impl = [', ' ["a.md","note"],', ' ["b.md","note"],', '];'].join('\n'));
+    assert.equal(syntaxProblem(repaired.candidate), undefined);
   });
 
   it('reports a delimiter it cannot prove instead of guessing', () => {
     const code = ['const a = [1}, [2};'].join('\n');
     const problem = String(syntaxProblem(code));
-    assert.equal(repairSyntax(code, problem), undefined, 'one edit cannot resolve two mismatches');
+    assert.equal(candidateSyntaxFix(code, problem), undefined, 'one edit cannot resolve two mismatches');
     const located = locateProblem(code, problem);
     assert.equal(located.noRepair, true);
     assert.equal(located.line, 1);
@@ -125,22 +149,19 @@ describe('repairSyntax', () => {
 
   it('removes a trailing comma before a closing parenthesis', () => {
     const code = ['for (const kw of ["a", "b"], ) {', '  run(kw);', '}'].join('\n');
-    const repaired = repairSyntax(code, String(syntaxProblem(code)));
-    assert.equal(repaired.code, ['for (const kw of ["a", "b"] ) {', '  run(kw);', '}'].join('\n'));
-    assert.equal(syntaxProblem(repaired.code), undefined);
+    const repaired = candidateSyntaxFix(code, String(syntaxProblem(code)));
+    assert.equal(repaired.candidate, ['for (const kw of ["a", "b"] ) {', '  run(kw);', '}'].join('\n'));
+    assert.equal(syntaxProblem(repaired.candidate), undefined);
   });
 
   it('leaves a legal trailing comma in a call alone', () => {
-    const code = 'f(a, );';
-    assert.equal(syntaxProblem(code), undefined, 'this parses, so no reading ever runs');
+    assert.equal(syntaxProblem('f(a, );'), undefined, 'this parses, so no reading ever runs');
   });
 
   it('names a bare value inside an object literal without inventing a property name', () => {
     const code = 'const x = { offset: 1, 83 };';
     const problem = String(syntaxProblem(code));
-    // A placeholder name turns a legal duplicate key into silent data loss:
-    // `{ key: "a", "b" }` would become `{ key: "a", key: "b" }`, and `key` reads as "b".
-    assert.equal(repairSyntax(code, problem), undefined);
+    assert.equal(candidateSyntaxFix(code, problem), undefined);
     const located = locateProblem(code, problem);
     assert.ok(located.column > 1, 'the position is still named');
     assert.match(located.explanation, /needs a name in front of it/);
@@ -148,177 +169,165 @@ describe('repairSyntax', () => {
 
   it('keeps a duplicate key from being invented', () => {
     const code = 'const o = { key: "a", "b" };';
-    assert.equal(repairSyntax(code, String(syntaxProblem(code))), undefined);
+    assert.equal(candidateSyntaxFix(code, String(syntaxProblem(code))), undefined);
   });
 
   it('repairs a shell parameter expansion but not a JavaScript typo', () => {
-    const shell = 'const c = `cd $dir && ls ${list#*/}`;';
-    const repaired = repairSyntax(shell, String(syntaxProblem(shell)));
-    assert.equal(repaired.code, 'const c = `cd $dir && ls \\${list#*/}`;');
-    // A missing operand is a typo, not a shell expansion: escaping it would print the text.
-    const typo = 'const out = `total: ${price +}`;';
-    assert.equal(repairSyntax(typo, String(syntaxProblem(typo))), undefined);
-    const other = 'const out = `sum: ${a b}`;';
-    assert.equal(repairSyntax(other, String(syntaxProblem(other))), undefined);
+    const shell = 'const c = ' + tick + 'cd $dir && ls ${list#*/}' + tick + ';';
+    const repaired = candidateSyntaxFix(shell, String(syntaxProblem(shell)));
+    assert.equal(repaired.candidate, 'const c = ' + tick + 'cd $dir && ls ' + bs + '${list#*/}' + tick + ';');
+    const typo = 'const out = ' + tick + 'total: ${price +}' + tick + ';';
+    assert.equal(candidateSyntaxFix(typo, String(syntaxProblem(typo))), undefined);
+    const other = 'const out = ' + tick + 'sum: ${a b}' + tick + ';';
+    assert.equal(candidateSyntaxFix(other, String(syntaxProblem(other))), undefined);
   });
 
   it('closes a quoted string that runs past its line', () => {
     const code = ['const a = [', '  "one",', '  "two', '];', 'const b = 1;'].join('\n');
-    const repaired = repairSyntax(code, String(syntaxProblem(code)));
-    assert.equal(syntaxProblem(repaired.code), undefined);
+    const repaired = candidateSyntaxFix(code, String(syntaxProblem(code)));
+    assert.equal(syntaxProblem(repaired.candidate), undefined);
     assert.equal(repaired.line, 3);
     assert.match(repaired.explanation, /raw line break/);
   });
 
   it('refuses to change a program when no reading is confirmed', () => {
-    const code = 'const x = ;';
-    assert.equal(repairSyntax(code, String(syntaxProblem(code))), undefined);
-  });
-});
-
-describe('formatSyntaxRejection with a multiline string', () => {
-  it('names the line of the quoted string that runs on', () => {
-    const code = ['const a = [', '  "one"', '  "two', '];'].join('\n');
-    const text = formatSyntaxRejection(code, String(syntaxProblem(code)));
-    assert.match(text, /line 3, column \d+/);
-    assert.match(text, /raw line break/);
-  });
-});
-describe('locateProblem without a known shape', () => {
-  // A raw backtick inside a template closes it early and turns the rest of the file into
-  // nonsense; the stripper then complains about whatever it met first (`Expected unicode
-  // escape`, `Unexpected character '：'`). Nothing about that shape is recognisable.
-  const broken = ['const text = `第一行 \\`ok\\` 与 `：这里断了', 'const x = 1;'].join('\n');
-
-  it('names the line a removal proof points at', () => {
-    const located = locateProblem(broken, String(syntaxProblem(broken)));
-    assert.equal(located.line, 1);
-    assert.equal(located.removal, true);
-    assert.equal(located.remaining, false);
+    assert.equal(candidateSyntaxFix('const x = ;', String(syntaxProblem('const x = ;'))), undefined);
   });
 
-  it('renders the evidence as proof about removal, with no caret', () => {
-    const text = formatSyntaxRejection(broken, String(syntaxProblem(broken)));
-    assert.match(text, /line 1, column 1/);
-    assert.match(text, /proof about removal/);
-    assert.equal(/\^/.test(text), false, 'a whole-line finding must not fake a column');
-  });
-
-  it('prefers a reading with a real column when one applies', () => {
-    const code = 'const x = { offset: 1, 83 };';
-    const located = locateProblem(code, String(syntaxProblem(code)));
-    assert.equal(located.removal, undefined);
-    assert.ok(located.column > 1);
-  });
-});
-describe('a template boundary off by one escape', () => {
-  it('repairs the single backtick edit that makes the program parse', () => {
-    const code = ['const s = `hello\\`;', 'const t = 1;'].join('\n');
-    const repaired = repairSyntax(code, String(syntaxProblem(code)));
-    assert.equal(repaired.code, 'const s = `hello`;\nconst t = 1;');
+  it('repairs the single backtick edit that makes an off-by-one program parse', () => {
+    const code = ['const s = ' + tick + 'hello' + bs + tick + ';', 'const t = 1;'].join('\n');
+    const repaired = candidateSyntaxFix(code, String(syntaxProblem(code)));
+    assert.equal(repaired.candidate, 'const s = ' + tick + 'hello' + tick + ';\nconst t = 1;');
     assert.equal(repaired.removed, true, 'the escape has to go, not another one be added');
     assert.equal(repaired.line, 1);
   });
 
-  it('rewrites nothing when more than one edit parses, and names both lines', () => {
-    const code = ['await tools.edit({', '  old_string: `a\\`,', '  new_string: `b`,', '});'].join('\n');
+  it('rewrites nothing when more than one edit parses', () => {
+    const code = ['await tools.edit({', '  old_string: ' + tick + 'a' + bs + tick + ',', '  new_string: ' + tick + 'b' + tick + ',', '});'].join('\n');
     const problem = String(syntaxProblem(code));
-    assert.equal(repairSyntax(code, problem), undefined, 'the program does not say which boundary was meant');
+    assert.equal(candidateSyntaxFix(code, problem), undefined, 'the program does not say which boundary was meant');
     const located = locateProblem(code, problem);
     assert.equal(located.ambiguous, true);
     assert.match(located.explanation, /line 2, 3/);
-    const text = formatSyntaxRejection(code, problem);
-    assert.match(text, /nothing was changed/);
-    assert.equal(/places in this program have it/.test(text), false);
   });
 });
 
-describe('a failure with no position', () => {
-  it('names the one line whose double quotes do not pair up', () => {
-    // The shape the stripper refuses without a position: a stray `"` left in a chain.
-    const code = [
-      'const a = [',
-      '"one",',
-      '"two".replace("t", "T").slice(0),"].join("\\n");',
-      'inspect(a);',
-    ].join('\n');
-    const problem = syntaxProblem(code);
-    assert.ok(problem !== undefined);
-    const text = formatSyntaxRejection(code, problem);
-    assert.match(text, /line 3 holds \d+ `"/);
-    assert.match(text, /an odd number/);
+describe('describeSyntaxFailure', () => {
+  it('returns nothing for a program that parses', () => {
+    assert.equal(describeSyntaxFailure('const x = 1;', { format: 'function-body' }, { candidate: true }), undefined);
   });
 
-  it('stays generic when the count names no single line', () => {
-    const code = ['const a = [', '"one\"",', '"two",', '].join("\\n");'].join('\n');
-    const problem = syntaxProblem(code);
-    assert.ok(problem !== undefined);
-    const text = formatSyntaxRejection(code, problem);
-    assert.doesNotMatch(text, /an odd number/);
-  });
-});
-
-describe('formatSyntaxRejection', () => {
-  it('renders the message, the position, a caret frame and the proof', () => {
+  it('offers a verified candidate only when asked, with a safety tail that survives truncation', () => {
     const code = ['const lines = [', '  "first"', '  "second"', '];'].join('\n');
-    const text = formatSyntaxRejection(code, String(syntaxProblem(code)));
-    assert.match(text, /^code run failed \(syntax error\): /);
-    assert.match(text, /line 2, column \d+/);
-    assert.match(text, /\^/);
-    assert.match(text, /makes the whole program parse/);
+    const candidate = describeSyntaxFailure(code, { format: 'function-body' }, { candidate: true });
+    assert.equal(candidate.action, 'candidate');
+    assert.match(candidate.message, /line 2, column \d+/);
+    assert.match(candidate.message, /reparses the whole program cleanly/);
+    assert.ok(candidate.message.endsWith('not applied or executed.'));
+    assert.ok(Array.from(candidate.message).length <= 460);
+    assert.equal(/\^/.test(candidate.message), false, 'no caret renderer');
+    const suggested = describeSyntaxFailure(code, { format: 'function-body' }, { candidate: false });
+    assert.equal(suggested.action, 'suggested');
+    assert.match(suggested.message, /Fix that spot/);
+    assert.doesNotMatch(suggested.message, /reparses the whole program/);
   });
 
-  it('clips a very long line instead of flooding the result', () => {
-    const long = 'const x = { ' + 'a: 1, '.repeat(60) + '83 };';
-    const text = formatSyntaxRejection(long, String(syntaxProblem(long)));
-    const widest = Math.max(...text.split('\n').map(line => line.length));
-    assert.ok(widest < 200, 'no line may exceed the frame width: ' + widest);
+  it('names a replacement candidate as replacing, not inserting', () => {
+    const code = 'const r = await tools.bash({ description: "d", command: ' + tick + 'cd /x && ls", x: 1 });';
+    const candidate = describeSyntaxFailure(code, { format: 'function-body' }, { candidate: true });
+    assert.equal(candidate.action, 'candidate');
+    assert.ok(candidate.message.includes('replacing ' + JSON.stringify('"') + ' with ' + JSON.stringify(tick)));
+    assert.ok(candidate.message.endsWith('not applied or executed.'));
   });
 
-  it('names the line when a string is broken across lines, and rewrites nothing', () => {
-    const code = [
-      'const r = await tools.bash({ command: [',
-      '  "node -e \'',
-      'const s=require(\\"fs\\").readFileSync(\\"a.json\\",\\"utf8\\");',
-      'console.log(s);',
-      '\'"',
-      '] });',
-    ].join('\n');
-    const problem = String(syntaxProblem(code));
-    assert.equal(repairSyntax(code, problem), undefined, 'the closing quote is missing, so this cannot be repaired');
-    const located = locateProblem(code, problem);
-    assert.equal(located.line, 3);
-    assert.equal(located.noRepair, true);
-    assert.match(located.explanation, /cannot span lines/);
-    const text = formatSyntaxRejection(code, problem);
-    assert.match(text, /nothing was changed/);
-    assert.match(text, /line 3, column/);
+  it('gives only a suggestion when no known shape explains the failure', () => {
+    const code = 'const x = ;';
+    const result = describeSyntaxFailure(code, { format: 'function-body' }, { candidate: true });
+    assert.equal(result.action, 'suggested');
+    assert.match(result.message, /no known shape explains it/);
+    assert.equal(/\^/.test(result.message), false);
   });
 
-  it('does not read an escaped quote inside one line as a stray escape', () => {
-    const code = ['const a = "x \\" y";', 'const b = `p \\` q`;', 'const c = ;'].join('\n');
-    const located = locateProblem(code, String(syntaxProblem(code)));
-    // The escaped quotes are legal; the failure is the bare `=`, which the removal proof names.
-    assert.equal(located.noRepair, undefined, 'a legal escape is not reported as a broken string');
-    assert.equal(located.line, 3);
-    assert.equal(located.removal, true);
+  it('names the line of a multiline string and offers no candidate', () => {
+    const code = ['const a = [', '  "one"', '  "two', '];'].join('\n');
+    const result = describeSyntaxFailure(code, { format: 'function-body' }, { candidate: true });
+    assert.equal(result.action, 'suggested');
+    assert.match(result.message, /line 3, column \d+/);
+    assert.match(result.message, /raw line break/);
+  });
+
+  it('names the one line whose double quotes do not pair up when there is no position', () => {
+    const code = ['const a = [', '"one",', '"two".replace("t", "T").slice(0),"].join("' + bs + 'n");', 'inspect(a);'].join('\n');
+    const problem = syntaxProblem(code);
+    assert.ok(problem !== undefined);
+    const result = describeSyntaxFailure(code, { format: 'function-body' }, { candidate: true });
+    assert.equal(result.action, 'suggested');
+    assert.match(result.message, /line 3 holds \d+ `"/);
+    assert.match(result.message, /an odd number/);
+  });
+
+  it('names the one line whose double quotes do not pair up', () => {
+    const code = ['const a = [', '"one",', '"two".replace("t", "T").slice(0),"].join("' + bs + 'n");', 'inspect(a);'].join('\n');
+    const odd = oddQuoteLine(code, tokenize(code));
+    assert.equal(odd.line, 3);
+    assert.equal(odd.count % 2, 1);
+    assert.equal(oddQuoteLine('const pair = "ok";', tokenize('const pair = "ok";')), undefined);
   });
 
   it('falls back to guidance without a figure when nothing is located', () => {
-    const code = 'const x = ;';
-    const text = formatSyntaxRejection(code, String(syntaxProblem(code)));
-    assert.match(text, /no known shape explains it/);
-    assert.equal(/\^/.test(text), false);
-  });
-  it('judges a program by the format the runtime will use', () => {
-    assert.equal(syntaxProblem('return 1;', { format: 'script' }), 'Return statement is not allowed here');
-    assert.equal(syntaxProblem('return 1;', { format: 'function-body' }), undefined);
-    assert.equal(syntaxProblem('import fs from "node:fs";', { format: 'script' }), undefined);
-    assert.match(syntaxProblem('import fs from "node:fs";', { format: 'function-body' }) ?? '', /outside of module code/);
+    const result = describeSyntaxFailure('const x = ;', { format: 'function-body' }, {});
+    assert.match(result.message, /no known shape explains it/);
+    assert.equal(/\^/.test(result.message), false);
   });
 
   it('does not call removing the only statement a proof', () => {
     const code = 'const x = ;\n';
     assert.equal(locateProblem(code, syntaxProblem(code, { format: 'script' }), { format: 'script' }), undefined);
+  });
+
+  it('reports a line proven by removal without faking a column', () => {
+    const code = ['const a = 1', 'const b = 2', 'const c = a b'].join('\n');
+    const result = describeSyntaxFailure(code, { format: 'function-body' }, { candidate: true });
+    assert.match(result.message, /proven by removal/);
+    assert.match(result.message, /No single proven candidate/);
+    assert.equal(/\^/.test(result.message), false);
+  });
+
+  it('reports ambiguous template boundaries as a suggestion', () => {
+    const code = ['await tools.edit({', '  old_string: ' + tick + 'a' + bs + tick + ',', '  new_string: ' + tick + 'b' + tick + ',', '});'].join('\n');
+    const result = describeSyntaxFailure(code, { format: 'function-body' }, { candidate: true });
+    assert.equal(result.action, 'suggested');
+    assert.match(result.message, /More than one template boundary/);
+    assert.match(result.message, /no single candidate is chosen/);
+    assert.doesNotMatch(result.message, /reparses the whole program/);
+  });
+
+  it('judges return and import by the runtime format', () => {
+    assert.equal(describeSyntaxFailure('return 1;', { format: 'function-body' }, { candidate: true }), undefined);
+    const scriptReturn = describeSyntaxFailure('return 1;', { format: 'script' }, { candidate: true });
+    assert.equal(scriptReturn.action, 'suggested');
+    assert.match(scriptReturn.message, /Return statement is not allowed here/);
+    assert.equal(describeSyntaxFailure('import fs from "node:fs";', { format: 'script' }, { candidate: true }), undefined);
+    const scriptImport = describeSyntaxFailure('import fs from "node:fs";', { format: 'function-body' }, { candidate: true });
+    assert.match(scriptImport.message, /outside of module code/);
+  });
+
+  it('keeps a long line out of the message and bounds its length', () => {
+    const code = 'const x = { ' + 'a: 1, '.repeat(60) + '83 };';
+    const result = describeSyntaxFailure(code, { format: 'function-body' }, { candidate: true });
+    assert.equal(result.action, 'suggested');
+    assert.ok(Array.from(result.message).length <= 460);
+    assert.equal(result.message.includes('\n'), false);
+    assert.match(result.message, /property needs a name/);
+  });
+});
+
+describe('removed repair and renderer exports', () => {
+  it('exposes evidence and candidate functions only', () => {
+    assert.equal(Object.hasOwn(syntax, 'formatSyntaxRejection'), false);
+    assert.equal(Object.hasOwn(syntax, 'repairSyntax'), false);
+    assert.equal(typeof syntax.candidateSyntaxFix, 'function');
+    assert.equal(typeof syntax.describeSyntaxFailure, 'function');
+    assert.equal(typeof syntax.syntaxProblem, 'function');
   });
 });
