@@ -377,16 +377,22 @@ if (host.skip !== undefined) {
 
   function createHarness({ program, scenario, config = {}, timeoutMs, registryConfig = {}, withAsk = true }) {
     const probe = { started: 0, completed: 0 };
+    /** Resolved after the harness context exists; a scenario can ask for one human approval. */
+    let requestApproval = () => Promise.resolve('unavailable');
     const probeTool = defineTool({
       name: 'probe',
       description: 'Wait for a bounded ordinary-tool delay.',
-      parameters: { delayMs: { type: 'number', required: true } },
+      parameters: {
+        delayMs: { type: 'number', required: true },
+        approvalMs: { type: 'number' },
+      },
       output: {
         schema: { type: 'string' },
         render: (_args, value) => [{ type: 'text', text: value }],
       },
       async execute(args, exec) {
         probe.started += 1;
+        if (typeof args.approvalMs === 'number') await requestApproval(args.approvalMs, exec);
         await delay(args.delayMs, exec.signal);
         probe.completed += 1;
         return 'probe:' + args.delayMs;
@@ -494,6 +500,15 @@ if (host.skip !== undefined) {
     registry.register(probeTool);
     registered.push(probeTool);
     apply(ctx, config);
+    requestApproval = async (approvalMs) => {
+      const hooks = activeHooks('approval/request');
+      const dispatch = (index) => {
+        const hook = hooks[index];
+        if (hook === undefined) return delay(approvalMs).then(() => 'allowed-once');
+        return hook.listener({ toolName: 'probe', callId: 'child-approval' }, () => dispatch(index + 1));
+      };
+      return dispatch(0);
+    };
     const pipeline = new ToolExecutionPipeline(ctx, {
       get: name => (name === 'run_code' ? registry.get(name) : undefined),
     });
@@ -906,5 +921,38 @@ if (host.skip !== undefined) {
     assert.equal(h.userQuestions.calls.length, 1);
     const { run: runRecord } = assertTargetedCopy(h.runtime.calls, { timeoutMs: 300, program });
     assert.equal(runRecord.aborted, false);
+  });
+
+  test('a nested approval wait pauses the budget until the human decides', { timeout: 6000 }, async (t) => {
+    const program = 'const value = await tools.probe({ delayMs: 1, approvalMs: 200 });\nconsole.log(value);';
+    const scenario = async ({ invoke }) => {
+      const value = await invoke('probe', { delayMs: 1, approvalMs: 200 });
+      return { output: [{ type: 'text', text: String(value) }] };
+    };
+    const h = createHarness({ program, scenario, timeoutMs: 80 });
+    const run = h.beginRun();
+    t.after(() => {
+      if (!run.controller.signal.aborted) run.controller.abort(new Error('test cleanup'));
+    });
+    const result = await withTimeout(run.promise, 2000, 'approval wait: run did not finish');
+    assert.equal(result.isError, false, 'a human approval wait must not consume the program budget');
+    assert.equal(h.probe.started, 1);
+    assert.equal(h.probe.completed, 1);
+    const { run: runRecord } = assertTargetedCopy(h.runtime.calls, { timeoutMs: 80, program });
+    assert.equal(runRecord.aborted, false);
+
+    const native = createHarness({
+      program, scenario, timeoutMs: 80, config: { waitForUser: false },
+    });
+    const nativeRun = native.beginRun();
+    t.after(() => {
+      if (!nativeRun.controller.signal.aborted) nativeRun.controller.abort(new Error('test cleanup'));
+    });
+    const timedOut = await withTimeout(nativeRun.promise, 2000, 'approval control: run did not finish');
+    assert.equal(timedOut.isError, true, 'without the watcher the approval wait consumes the budget');
+    assert.equal(native.probe.started, 1);
+    assert.equal(native.probe.completed, 0, 'the control run must be cut off during the approval wait');
+    const { run: nativeRecord } = assertNativeRun(native.runtime.calls, { timeoutMs: 80, program });
+    assert.equal(nativeRecord.aborted, true);
   });
 }

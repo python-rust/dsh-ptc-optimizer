@@ -9,6 +9,8 @@ timeout values, and it retries nothing. It diagnoses settled failures and, becau
 defaults to true, may route a qualifying root `run_code` dispatch through a runtime copy whose
 budget pauses during the actual `ask_user_question` tool dispatch, including its argument-validation
 phase, and resumes when that call settles; a validation rejection releases the pause immediately.
+The same clock pauses while an approval requested by a matching subcall of that run is pending,
+so a human decision is not charged to the program's budget.
 The three legacy runtime capabilities remain explicit, off-by-default switches; pure diagnostics
 requires `waitForUser: false` with those three switches off.
 
@@ -47,7 +49,9 @@ listeners. Diagnostic code reads the settled result and the call arguments, and 
 or the original signal. There is no `tools/pre-execute` hook, no pre-flight rejection, and no
 injection of a program prelude. The default `waitForUser` value additionally installs the shared
 runtime observer from section 5: a qualifying root dispatch is routed through the local pausable
-question-wait clock, which is the only execution-time effect that is on by default. With
+human-wait clock, which pauses for a dispatched `ask_user_question` and for an approval requested
+by a matching child dispatch; that clock and its prepended `approval/request` watcher are the only
+execution-time effects that are on by default. With
 `waitForUser: false` and the three legacy switches off, no runtime observer or wrapper is installed
 and the plugin is pure diagnostics.
 
@@ -61,9 +65,9 @@ keeps the decision with the caller; a silently changed call can succeed with the
 
 Earlier releases rewrote calls before dispatch. Those automatic rewrites remain removed; the
 legacy compatibility switches in section 5 cover only the bounded runtime cases they name, while
-`waitForUser` adds the default-on question-wait budget. Tests assert the opposite where it
-matters: valid arguments stay untouched, failures stay failures, and only evidence or the
-explicit recovery notice is added.
+`waitForUser` adds the default-on human-wait budget (a dispatched question and an approval
+requested by a matching child). Tests assert the opposite where it matters: valid arguments stay
+untouched, failures stay failures, and only evidence or the explicit recovery notice is added.
 
 ### Transport of a failure diagnostic
 
@@ -175,7 +179,7 @@ The switches now split cleanly between analysis and execution:
 | `argRepair` | `true` | Argument diagnosis, local path/anchor evidence, and argument/anchor hints. No rewrite. |
 | `syntaxCheck` | `true` | On demand, re-parse a failed `run_code` program for a supported format and a failure that does not already establish execution. Parser positions come only from the parser; heuristic results are clues, and verified candidate coordinates are edit points. No pre-flight parse. |
 | `syntaxRepair` | `true` | With `syntaxCheck`, include a verified syntax candidate. Never applied. |
-| `waitForUser` | `true` | Default human-wait handling: for an eligible root `run_code` call with a finite budget, pause the execution budget during the actual `ask_user_question` tool dispatch, including its argument-validation phase; a validation rejection releases the pause immediately. Queueing and ordinary execution still count. Independent of the legacy switches. |
+| `waitForUser` | `true` | Default human-wait handling: for an eligible root `run_code` call with a finite budget, pause the execution budget during the actual `ask_user_question` tool dispatch, including its argument-validation phase, and while an approval requested by a matching child dispatch is pending; a validation rejection or an approval settlement releases the corresponding pause. Queueing and ordinary execution still count. Independent of the legacy switches. |
 | `ptcNoArgs` | `false` | Opt-in compatibility: scoped-repl environment initializer. |
 | `unboundedInteractive` | `false` | Opt-in compatibility: bounded budget raise for a direct interactive first call. |
 | `recoverEnvironment` | `false` | Opt-in compatibility: exact-conflict environment release and one retry. |
@@ -184,8 +188,9 @@ The switches now split cleanly between analysis and execution:
 
 `waitForUser` defaults to true; the three legacy compatibility switches stay false by default.
 Any active runtime capability, including the default `waitForUser`, installs the runtime observer
-described in section 5. Only `waitForUser: false` together with `ptcNoArgs`,
-`unboundedInteractive`, and `recoverEnvironment` all false makes `installRuntime` inert and leaves
+described in section 5, and `waitForUser` also registers its prepended `approval/request` watcher.
+Only `waitForUser: false` together with `ptcNoArgs`, `unboundedInteractive`, and
+`recoverEnvironment` all false makes `installRuntime` inert and leaves
 the plugin purely diagnostic. An old configuration with `true` values parses, but it triggers only
 the narrow compatibility behavior described below; no switch restores an automatic rewrite.
 
@@ -345,7 +350,7 @@ definition. Compatibility failures are logged and degrade only that capability; 
 the host's spec or block diagnostics. `dispose` is asynchronous: it removes the observer, drops
 this instance out of live dispatch participation, and releases its provider references.
 
-### `waitForUser: true` — pause only for the real question tool
+### `waitForUser: true` — pause for real human waits
 
 `waitForUser` defaults true. `lib/question-wait.js` owns the per-run pausable budget, and the
 dispatch gate in `lib/runtime-scope.js` delegates only for an active root `run_code` dispatch, the
@@ -370,6 +375,19 @@ or an ineligible dispatch keeps the original run. The internal execution copy is
 be identified with the original spec. Recovery reuses the clock across its retry; `wait_agent` is
 not covered. With all four runtime switches false (`waitForUser: false` plus the three legacy
 switches), `installRuntime` is inert.
+
+The same clock covers an approval wait. Around every child `tools/execute` dispatch whose
+`exec.parent.token` matches the run's registered host token, `lib/runtime-scope.js` enters that
+run's wait context in `AsyncLocalStorage`; `lib/runtime.js` prepends one `approval/request`
+listener that, inside such a context, pauses the clock for the whole answerer chain and resumes on
+every settlement, including a synchronous throw and an asynchronous rejection. The listener is
+read-only: it never claims the request, reads its fields, or changes the outcome, and it exists
+only while `waitForUser` is on. A widening `sandbox_permissions` retry on a subcall is the
+motivating case: DSH asks for approval inside the child's tool body, which is inside the wait
+context, so the human decision no longer consumes the program's budget. An approval requested
+before the child dispatch (a pre-execute `ask` decision on that child) or outside a matching child
+has no wait context and keeps the ordinary budget. This is why the plugin does not need the old
+lexical approval-field kludge, and `approvalFields` stays a parsed, unused compatibility key.
 
 ### `recoverEnvironment: true` — release and retry once
 
@@ -556,7 +574,10 @@ available. DSH 0.3's legacy `ask_user_question` has no timeout of its own while 
 is closed, so `waitForUser` does not change host timers; it gives an eligible resolved run an
 equivalent pausable clock and pauses while the real question-tool dispatch is in flight, including
 its argument-validation phase; a validation rejection releases the pause immediately. It never
-reads program text. DSH 0.3 providers no
+reads program text. A PTC child call reaches the host pipeline's execute stage, so a sandbox
+escalation approval made inside that tool body runs inside the child's wait context and is
+covered; a pre-execute `ask` decision on the child is made before that stage and is not.
+DSH 0.3 providers no
 longer raise the old retained-environment policy conflict; the `recoverEnvironment` wrapper stays
 bounded to that exact rejection for older or alternative providers.
 
@@ -599,8 +620,13 @@ bounded to that exact rejection for older or alternative providers.
   `run_code` call with a finite budget and a real `ask_user_question` binding. The pause begins with
   the actual `ask_user_question` tool dispatch, including its argument-validation phase, and ends
   when that call settles; a request rejected in validation releases the pause immediately. Queueing
-  before dispatch and ordinary program execution keep consuming the budget. Question text is not
-  read, program text is not inspected, and `wait_agent` is not covered. Explicit `timeoutMs` still
+  before dispatch and ordinary program execution keep consuming the budget. The same clock pauses
+  while an approval requested by a matching child dispatch is pending and resumes on any
+  settlement, so an approval made by a subcall's tool body (a widening `sandbox_permissions` retry,
+  for example) is excluded from the budget. An approval requested before that child dispatch or
+  outside a matching child is not covered; the watcher never reads or changes the decision.
+  Question text is not read, program text is not inspected, and `wait_agent` is not covered.
+  Explicit `timeoutMs` still
   sets the execution budget, and remaining time, cancellation, and subcall limits continue to apply
   after that call settles. Original resolve results, the original spec, returned values, and the
   `maxSubCalls` quota are unchanged; the internal runtime copy is not promised to be the same

@@ -1,7 +1,7 @@
 {
   "name": "dsh-ptc-optimizer",
-  "version": "0.21.0",
-  "description": "Diagnoses failing PTC tool calls and programs with compact marked advice. By default it pauses eligible run_code execution budgets during the actual ask_user_question tool dispatch, including its argument-validation phase, until that call settles; a request rejected in validation releases the pause immediately. Queueing and ordinary execution still count, and external cancellation during that dispatch still takes effect immediately. Legacy runtime compatibility stays opt-in; the plugin never changes arguments or permissions.",
+  "version": "0.22.0",
+  "description": "Diagnoses failing PTC tool calls and programs with compact marked advice. By default it pauses eligible run_code execution budgets during the actual ask_user_question tool dispatch, including its argument-validation phase, and while an approval requested by one of the program's own subcalls is pending; a validation rejection or an approval settlement releases the corresponding pause. A widening sandbox_permissions retry inside a program is the motivating approval case. Queueing and ordinary execution still count, and external cancellation during that dispatch still takes effect immediately. Legacy runtime compatibility stays opt-in; the plugin never changes arguments or permissions.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

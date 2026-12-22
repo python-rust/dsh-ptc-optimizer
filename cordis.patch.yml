@@ -4,8 +4,11 @@
 # with a finite budget and a real ask_user_question binding, the execution budget pauses
 # during the actual ask_user_question tool dispatch, including its argument-validation
 # phase, and ends when that call settles. A request rejected in validation releases the
-# pause immediately; queueing and ordinary execution still count, and external
-# cancellation during that dispatch still takes effect immediately. The three legacy
+# pause immediately. The same clock pauses while an approval requested by one of the
+# program's own subcalls is pending (a widening sandbox_permissions retry, for example),
+# so a human decision is not charged to the program's budget. Queueing and ordinary
+# execution still count, and external cancellation during that dispatch still takes
+# effect immediately. The three legacy
 # compatibility switches stay off.
 # Setting waitForUser false and leaving those three off is the pure-diagnostics setup.
 # Override the row from a profile patch to tune it (a matching override replaces the

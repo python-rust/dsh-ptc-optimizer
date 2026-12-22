@@ -24,8 +24,11 @@ function createContext(runtime) {
       if (state.readError !== undefined) throw state.readError;
       return name === 'ptcRuntime' ? state.runtime : undefined;
     },
-    on(event, handler) {
-      const entry = { event, handler, active: true };
+    on(event, handler, options) {
+      const entry = {
+        event, handler, active: true,
+        options: options === true ? { prepend: true } : options,
+      };
       state.handlers.push(entry);
       return () => { entry.active = false; };
     },
@@ -51,6 +54,12 @@ function observer(state) {
 
 function dispatch(state, exec, next) {
   return observer(state)(exec, next);
+}
+
+function approvalObserver(state) {
+  const entry = state.handlers.find(handler => handler.event === 'approval/request' && handler.active);
+  assert.ok(entry, 'runtime registered an approval/request watcher');
+  return entry;
 }
 
 function dispatchChain(states, exec, next) {
@@ -2468,6 +2477,150 @@ describe('waitForUser root-run integration', () => {
     assert.equal(result.resumed, 'abort', 'the timer must resume after the shared ask subcall');
     await aInstall.dispose();
     await bInstall.dispose();
+  });
+
+  it('pauses the budget while a matching subcall waits for approval', async () => {
+    const runtime = budgetRuntime();
+    runtime.seen = [];
+    const { ctx, state } = createContext(runtime);
+    const agent = { id: 'approval-child-agent' };
+    const rootToken = Symbol('approval-root');
+    const timeoutMs = 60;
+    const approvalMs = 160;
+    runtime.run = async function (spec) {
+      runtime.seen.push(spec);
+      const approval = approvalObserver(state).handler;
+      let outcome;
+      await dispatch(state, {
+        name: 'bash', token: Symbol('bash-child'), parent: { token: rootToken },
+      }, async () => {
+        outcome = await approval({ toolName: 'bash', callId: 'call-approval:ptc:1' }, async () => {
+          await delay(approvalMs);
+          return 'allowed-once';
+        });
+        return { output: [] };
+      });
+      const abortedDuringApproval = spec.signal.aborted === true;
+      const resumed = await Promise.race([
+        waitForAbort(spec.signal).then(() => 'abort'),
+        delay(500).then(() => 'safety'),
+      ]);
+      return { output: [], outcome, abortedDuringApproval, resumed };
+    };
+    const installed = installRuntime(ctx, { waitForUser: true });
+    let result;
+    await dispatch(state, rootExec(agent, { token: rootToken, arguments: { code: ASK } }), async () => {
+      const spec = runtime.resolve(hostRunCodeRequest(ASK, { owner: agent, timeoutMs }));
+      result = await runtime.run(spec);
+      return { isError: false };
+    });
+    assert.equal(result.outcome, 'allowed-once', 'the approval outcome passes through unchanged');
+    assert.equal(result.abortedDuringApproval, false, 'an approval inside the subcall pauses the timer');
+    assert.equal(result.resumed, 'abort', 'the timer resumes after the approval settles');
+    await installed.dispose();
+  });
+
+  it('leaves approvals outside a matching subcall on the ordinary budget', async () => {
+    const runScenario = async (label, rootToken, invokeApproval) => {
+      const runtime = budgetRuntime();
+      const { ctx, state } = createContext(runtime);
+      const agent = { id: 'approval-outside-agent' };
+      let approval;
+      let outcome;
+      runtime.run = async function (spec) {
+        outcome = await invokeApproval(state, approval);
+        return { output: [], aborted: spec.signal.aborted === true };
+      };
+      const installed = installRuntime(ctx, { waitForUser: true });
+      approval = approvalObserver(state).handler;
+      let result;
+      await dispatch(state, rootExec(agent, { token: rootToken, arguments: { code: ASK } }), async () => {
+        result = await runtime.run(runtime.resolve(hostRunCodeRequest(ASK, { owner: agent, timeoutMs: 60 })));
+        return { isError: false };
+      });
+      assert.equal(outcome, 'allowed-once', label + ': the decision still passes through');
+      assert.equal(result.aborted, true, label + ': an unmatched approval must not pause the timer');
+      await installed.dispose();
+    };
+    await runScenario('outside every subcall', Symbol('outside-root'), (state, approval) =>
+      approval({}, async () => { await delay(150); return 'allowed-once'; }));
+    await runScenario('inside a foreign parent token', Symbol('foreign-root-owner'), (state, approval) =>
+      dispatch(state, {
+        name: 'bash', token: Symbol('foreign-child'), parent: { token: Symbol('foreign-root') },
+      }, async () => approval({}, async () => { await delay(150); return 'allowed-once'; })));
+  });
+
+  it('holds one pause while several approvals from the same subcall are pending', async () => {
+    const runtime = budgetRuntime();
+    const { ctx, state } = createContext(runtime);
+    const agent = { id: 'approval-concurrent-agent' };
+    const rootToken = Symbol('concurrent-approval-root');
+    runtime.run = async function (spec) {
+      let abortedAfterFast = true;
+      let abortedAfterSlow = true;
+      await dispatch(state, {
+        name: 'bash', token: Symbol('concurrent-child'), parent: { token: rootToken },
+      }, async () => {
+        const slow = approval({}, async () => { await delay(150); return 'allowed-once'; });
+        const fast = approval({}, async () => { await delay(40); return 'rejected'; });
+        await fast;
+        abortedAfterFast = spec.signal.aborted === true;
+        await slow;
+        abortedAfterSlow = spec.signal.aborted === true;
+        return { output: [] };
+      });
+      const resumed = await Promise.race([
+        waitForAbort(spec.signal).then(() => 'abort'),
+        delay(500).then(() => 'safety'),
+      ]);
+      return { output: [], abortedAfterFast, abortedAfterSlow, resumed };
+    };
+    const installed = installRuntime(ctx, { waitForUser: true });
+    const approval = approvalObserver(state).handler;
+    let result;
+    await dispatch(state, rootExec(agent, { token: rootToken, arguments: { code: ASK } }), async () => {
+      result = await runtime.run(runtime.resolve(hostRunCodeRequest(ASK, { owner: agent, timeoutMs: 60 })));
+      return { isError: false };
+    });
+    assert.equal(result.abortedAfterFast, false, 'the timer stays paused while one approval remains');
+    assert.equal(result.abortedAfterSlow, false, 'the last settlement resumes the timer, not the first');
+    assert.equal(result.resumed, 'abort', 'the timer resumes after every approval settles');
+    await installed.dispose();
+  });
+
+  it('watches approvals only while waitForUser supplies the pausable clock', async () => {
+    const enabled = createContext(budgetRuntime());
+    const enabledInstall = installRuntime(enabled.ctx, { waitForUser: true });
+    const entry = approvalObserver(enabled.state);
+    assert.deepEqual(entry.options, { prepend: true }, 'the watcher wraps the answerer chain');
+    await enabledInstall.dispose();
+    assert.equal(entry.active, false, 'unloading removes the approval watcher');
+
+    const disabled = createContext(budgetRuntime());
+    const disabledInstall = installRuntime(disabled.ctx, { waitForUser: false, recoverEnvironment: true });
+    assert.equal(
+      disabled.state.handlers.some(handler => handler.event === 'approval/request'),
+      false,
+      'without a pausable clock the plugin must not listen for approvals',
+    );
+    await disabledInstall.dispose();
+  });
+
+  it('delegates an unclaimed approval decision and its failure unchanged', async () => {
+    const { ctx, state } = createContext(budgetRuntime());
+    const installed = installRuntime(ctx, { waitForUser: true });
+    const approval = approvalObserver(state).handler;
+    assert.equal(await approval({}, async () => 'rejected'), 'rejected');
+    assert.equal(await approval({}, () => 'cancelled'), 'cancelled');
+    await assert.rejects(
+      approval({}, async () => { throw new Error('answerer down'); }),
+      /answerer down/,
+    );
+    assert.throws(
+      () => approval({}, () => { throw new Error('sync answerer down'); }),
+      /sync answerer down/,
+    );
+    await installed.dispose();
   });
 
   it('keeps ask programs native when waitForUser is false', async () => {
