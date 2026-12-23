@@ -1,6 +1,8 @@
 # Mounts the optimizer as its own Loader entry. It appends diagnostics only to visible
-# direct or outer failures and never rewrites a call, program, permission, or original
-# resolved limit. With no config, waitForUser is on: for an eligible root run_code call
+# direct or outer failures. In a danger-full-access session it also removes
+# sandbox_permissions and justification from tool-call arguments before dispatch; no other
+# call, program, permission, or original resolved limit is rewritten. With no config,
+# waitForUser is on: for an eligible root run_code call
 # with a finite budget and a real ask_user_question binding, the execution budget pauses
 # during the actual ask_user_question tool dispatch, including its argument-validation
 # phase, and ends when that call settles. A request rejected in validation releases the
@@ -10,7 +12,8 @@
 # execution still count, and external cancellation during that dispatch still takes
 # effect immediately. The three legacy
 # compatibility switches stay off.
-# Setting waitForUser false and leaving those three off is the pure-diagnostics setup.
+# Setting waitForUser false and leaving those three off removes the runtime observer and
+# wrappers, but the full-access escalation guard and diagnostics remain.
 # Override the row from a profile patch to tune it (a matching override replaces the
 # whole config), for example:
 #

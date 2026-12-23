@@ -168,7 +168,7 @@ if (host.skip !== undefined) {
     }],
   ]);
 
-  function makeRuntime({ retainsState = false } = {}) {
+  function makeRuntime({ retainsState = false, sandboxMode } = {}) {
     const calls = { resolve: 0, run: 0, release: 0, invocations: [], releasedOwners: [] };
     const runtime = {
       language: 'typescript',
@@ -176,7 +176,7 @@ if (host.skip !== undefined) {
       programFormat: 'function-body',
       retainsState,
       get timeout() { return { defaultMs: 60000, maxMs: 600000 }; },
-      get sandboxMode() { return undefined; },
+      get sandboxMode() { return sandboxMode; },
       get executionInstructions() { return ''; },
       resolve(request) {
         calls.resolve += 1;
@@ -242,10 +242,11 @@ if (host.skip !== undefined) {
     return { runtime, calls };
   }
 
-  function createContext(runtime, { workingDirectory = false } = {}) {
+  function createContext(runtime, { workingDirectory = false, sandboxPolicy } = {}) {
     const listeners = new Map();
     const services = new Map([['ptcRuntime', runtime]]);
     if (workingDirectory) services.set('workingDirectory', { ensure: async () => '/virtual/ptc-workspace' });
+    if (sandboxPolicy !== undefined) services.set('sandboxPolicy', sandboxPolicy);
     const observed = { postDecisions: [], warnings: [] };
     const activeHooks = event => (listeners.get(event) ?? []).filter(hook => !hook.removed);
     const on = (event, listener, options) => {
@@ -332,9 +333,11 @@ if (host.skip !== undefined) {
     agent = false,
     retainsState = false,
     extraArgs,
+    sandboxPolicy,
+    runtimeSandboxMode,
   }) {
-    const { runtime, calls } = makeRuntime({ retainsState });
-    const { ctx, observed } = createContext(runtime, { workingDirectory: agent });
+    const { runtime, calls } = makeRuntime({ retainsState, sandboxMode: runtimeSandboxMode });
+    const { ctx, observed } = createContext(runtime, { workingDirectory: agent, sandboxPolicy });
     const results = [];
     ctx.on('tools/result', (exec, result) => {
       results.push({ parent: exec.parent, exec, result });
@@ -571,5 +574,65 @@ if (host.skip !== undefined) {
     assert.equal(disabled.calls.run, 1);
     assert.equal(disabled.calls.release, 0);
     assert.notEqual(parseDiagnosticBlock(disabled.result.content)?.action, 'recovered');
+  });
+  test('full-access guard removes escalation fields before the real pipeline dispatches', async () => {
+    const { runtime } = makeRuntime();
+    const { ctx } = createContext(runtime, { sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access' }) } });
+    apply(ctx, { waitForUser: false });
+    const seen = [];
+    const probe = defineTool({
+      name: 'probe',
+      description: 'Record the arguments it receives.',
+      parameters: {
+        command: { type: 'string', required: true },
+        sandbox_permissions: { type: 'string' },
+        justification: { type: 'string' },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: value }],
+      },
+      async execute(args) {
+        seen.push(args);
+        return Object.keys(args).sort().join(',');
+      },
+    });
+    const pipeline = new ToolExecutionPipeline(ctx, { get: name => (name === 'probe' ? probe : undefined) });
+    const preparation = await pipeline.prepare({
+      callId: 'probe-call',
+      name: 'probe',
+      arguments: { command: 'ls', sandbox_permissions: 'workspace-write', justification: '' },
+      signal: new AbortController().signal,
+    });
+    assert.equal(preparation.kind, 'dispatch');
+    assert.deepEqual(preparation.exec.arguments, { command: 'ls' });
+    const outcome = await pipeline.dispatch(preparation.exec);
+    const result = await pipeline.complete(preparation.exec, outcome);
+    assert.equal(result.isError, false);
+    assert.deepEqual(seen, [{ command: 'ls' }]);
+  });
+  test('full-access guard prevents the blank-justification rejection for run_code itself', async () => {
+    const sandboxPolicy = { resolve: () => ({ mode: 'danger-full-access', workspaceRoot: '/virtual/ptc-workspace' }) };
+    const extraArgs = { sandbox_permissions: 'workspace-write', justification: '' };
+    const baseline = await runScenario({
+      code: SUCCESS_CODE,
+      installPlugin: false,
+      sandboxPolicy,
+      runtimeSandboxMode: 'danger-full-access',
+      extraArgs,
+    });
+    assert.equal(baseline.result.isError, true);
+    assert.match(baseline.result.error.message, /invalid justification: expected a non-empty sentence/);
+
+    const guarded = await runScenario({
+      code: SUCCESS_CODE,
+      installPlugin: true,
+      sandboxPolicy,
+      runtimeSandboxMode: 'danger-full-access',
+      extraArgs,
+    });
+    assert.equal(guarded.result.isError, false);
+    assert.equal(guarded.result.content[0].text, 'echo:ok');
+    assert.deepEqual(guarded.exec.arguments, { code: SUCCESS_CODE, description: 'integration test' });
   });
 }

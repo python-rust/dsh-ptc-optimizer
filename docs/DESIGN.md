@@ -4,15 +4,18 @@ This document records the current implementation and the reasoning behind its sa
 is aimed at contributors; user-facing behavior, installation, and migration are covered in the
 [README](../README.md). References to DSH internals describe the target host, DSH 0.3.0-rc.4.
 
-By default the plugin does not rewrite calls, arguments, programs, permissions, or original
-timeout values, and it retries nothing. It diagnoses settled failures and, because `waitForUser`
-defaults to true, may route a qualifying root `run_code` dispatch through a runtime copy whose
-budget pauses during the actual `ask_user_question` tool dispatch, including its argument-validation
-phase, and resumes when that call settles; a validation rejection releases the pause immediately.
-The same clock pauses while an approval requested by a matching subcall of that run is pending,
-so a human decision is not charged to the program's budget.
-The three legacy runtime capabilities remain explicit, off-by-default switches; pure diagnostics
-requires `waitForUser: false` with those three switches off.
+By default the plugin rewrites no programs, permissions, or original timeout values, and it
+retries nothing. Its single argument rewrite is the full-access escalation guard: in a
+`danger-full-access` session it removes `sandbox_permissions` and `justification` before dispatch,
+where no mode is wider and those fields could only be a no-op or a validation error. It diagnoses
+settled failures and, because `waitForUser` defaults to true, may route a qualifying root
+`run_code` dispatch through a runtime copy whose budget pauses during the actual
+`ask_user_question` tool dispatch, including its argument-validation phase, and resumes when that
+call settles; a validation rejection releases the pause immediately. The same clock pauses while
+an approval requested by a matching subcall of that run is pending, so a human decision is not
+charged to the program's budget. The three legacy runtime capabilities remain explicit,
+off-by-default switches; `waitForUser: false` with those three switches off removes the runtime
+observer and wrappers, but the full-access guard and result diagnostics remain.
 
 ### What a diagnostic must survive
 
@@ -44,16 +47,29 @@ the reason a call fails, and it may never turn a failure into a success.
 ## 1. Default boundary and failure transport
 
 `lib/index.js` always registers the read-only `tools/post-execute` and synchronous `tools/result`
-listeners. Diagnostic code reads the settled result and the call arguments, and never mutates
+listeners, plus the full-access escalation guard's `tools/pre-execute` listener described below.
+Diagnostic code reads the settled result and the call arguments, and never mutates
 `exec`, its arguments, the program, a tool definition, permissions, an original resolved limit,
-or the original signal. There is no `tools/pre-execute` hook, no pre-flight rejection, and no
+or the original signal. There is no other `tools/pre-execute` hook, no pre-flight rejection, and no
 injection of a program prelude. The default `waitForUser` value additionally installs the shared
 runtime observer from section 5: a qualifying root dispatch is routed through the local pausable
 human-wait clock, which pauses for a dispatched `ask_user_question` and for an approval requested
-by a matching child dispatch; that clock and its prepended `approval/request` watcher are the only
-execution-time effects that are on by default. With
-`waitForUser: false` and the three legacy switches off, no runtime observer or wrapper is installed
-and the plugin is pure diagnostics.
+by a matching child dispatch. That clock, its prepended `approval/request` watcher, and the
+full-access escalation guard are the execution-time effects that are on by default. With
+`waitForUser: false` and the three legacy switches off, no runtime observer or wrapper is installed;
+the full-access guard and result diagnostics remain.
+
+The full-access escalation guard (`lib/full-access.js`) is the one deliberate exception to the
+no-rewrite rule, and it is narrower than the old automatic escalation removal: it acts only when
+`sandboxPolicy.resolve({ session })` returns `danger-full-access`. No mode is wider than that, so
+`validateEscalationArgs` and `approveEscalation` can only treat the pair as a no-op or reject it;
+removing `sandbox_permissions` and `justification` therefore changes no effective mode, permission,
+or approval opportunity. It applies to every tool, including third-party tools that reuse the
+field names, because in full access none of them can grant anything through those fields. The
+listener is prepended so arguments are settled before other policy reads them; it always resumes
+the chain exactly once, and a failing policy resolve or an unwritable execution object warns and
+leaves the call unchanged. Confined modes, widening requests in those modes, unknown modes, and
+unresolvable policies stay untouched. The guard has no switch and is not gated by `tools`.
 
 This boundary follows the host, not a preference for smaller patches. DSH 0.3.0-rc.4's
 `PreToolDecision` excludes input rewriting, and `tools/execute` expects a replacement of
@@ -63,11 +79,12 @@ dropping fields, clamping a number, moving a read window, or rewriting a syntax 
 something syntactic, and none proves what the caller meant. A rejected call with exact evidence
 keeps the decision with the caller; a silently changed call can succeed with the wrong effect.
 
-Earlier releases rewrote calls before dispatch. Those automatic rewrites remain removed; the
-legacy compatibility switches in section 5 cover only the bounded runtime cases they name, while
-`waitForUser` adds the default-on human-wait budget (a dispatched question and an approval
-requested by a matching child). Tests assert the opposite where it matters: valid arguments stay
-untouched, failures stay failures, and only evidence or the explicit recovery notice is added.
+Earlier releases rewrote calls before dispatch. Those automatic rewrites remain removed except
+for the full-access guard; the legacy compatibility switches in section 5 cover only the bounded
+runtime cases they name, while `waitForUser` adds the default-on human-wait budget (a dispatched
+question and an approval requested by a matching child). Tests assert the opposite where it
+matters outside full access: arguments stay untouched, failures stay failures, and only evidence
+or the explicit recovery notice is added.
 
 ### Transport of a failure diagnostic
 
@@ -175,7 +192,7 @@ The switches now split cleanly between analysis and execution:
 
 | Key | Default | Effect |
 | --- | --- | --- |
-| `tools` | `["bash", "pwsh", "write", "edit", "run_code"]` | Which tools' escalation failures receive advice; also gates escalation hints. No permission change. |
+| `tools` | `["bash", "pwsh", "write", "edit", "run_code"]` | Which tools' escalation failures receive advice; also gates escalation hints. The full-access escalation guard is not gated by this list. No permission change. |
 | `argRepair` | `true` | Argument diagnosis, local path/anchor evidence, and argument/anchor hints. No rewrite. |
 | `syntaxCheck` | `true` | On demand, re-parse a failed `run_code` program for a supported format and a failure that does not already establish execution. Parser positions come only from the parser; heuristic results are clues, and verified candidate coordinates are edit points. No pre-flight parse. |
 | `syntaxRepair` | `true` | With `syntaxCheck`, include a verified syntax candidate. Never applied. |
@@ -320,7 +337,8 @@ shapes, the sent program. Text at and after a `Captured output:` section and sta
 ignored; a quoted sentence in a program log or another exception cannot supply a hint, and several
 shapes require a match at the failure head rather than anywhere in the message. The retained
 shapes include escalation pairs that cannot widen (only when the tool is in
-`tools`), binding calls without a lossless argument, a query list over a tool's per-call cap
+`tools`; in full access the guard removes the pair before dispatch, so this advice appears only
+in confined or unresolvable modes), binding calls without a lossless argument, a query list over a tool's per-call cap
 (`arguments`), a job id from another session, a shadowed `tools` binding when the tool is
 registered, ripgrep/Rust regex syntax and the missing multiline flag, JavaScript inline regex
 flags, reading `.stdout` from a non-foreground result, MCP result envelopes, `JSON.parse` receiving
@@ -337,7 +355,8 @@ Only when `ptcNoArgs`, `unboundedInteractive`, `recoverEnvironment`, and `waitFo
 false does it return an inert object: it never reads `ctx.get('ptcRuntime')`, registers no hook or
 initializer, changes no definition or timeout, and `takeRecovery` always returns false. Because
 `waitForUser` defaults true, the default configuration is not inert; the three legacy switches
-remain opt-in.
+remain opt-in. The full-access guard is not part of this layer: `lib/index.js` installs it
+unconditionally, so it remains active even when this runtime adapter is inert.
 
 With at least one runtime capability active, it registers one read-only `tools/execute` observer.
 Before a root `run_code` dispatch, the instance joins the provider-wide runtime scope in
@@ -584,11 +603,14 @@ bounded to that exact rejection for older or alternative providers.
 ## Limitations
 
 - The default path is not pure diagnostics: `waitForUser` defaults on and may install the shared
-  runtime observer and run an eligible root `run_code` call with a pausable runtime copy. It does
-  not rewrite calls, arguments, or permissions, and failure diagnostics remain read-only. Pure
-  diagnostics requires `waitForUser: false` plus all three legacy switches off. A candidate is a
-  proof under a full validator or a full re-parse, not a proof of intent, and it is never applied.
-  An unmarked failure stays unmarked; the plugin cannot prove a diagnosis for every failure.
+  runtime observer and run an eligible root `run_code` call with a pausable runtime copy, and the
+  full-access escalation guard is always installed and removes the escalation pair only in
+  `danger-full-access`. Outside that mode the plugin does not rewrite calls or permissions, and
+  failure diagnostics remain read-only. `waitForUser: false` with all three legacy switches off
+  removes the runtime observer and wrappers but leaves the guard and diagnostics; no configuration
+  is pure diagnostics. A candidate is a proof under a full validator or a full re-parse, not a
+  proof of intent, and it is never applied. An unmarked failure stays unmarked; the plugin cannot
+  prove a diagnosis for every failure.
 - Argument candidates require a complete validator from the DSH installation or an injected one.
   Without it, only conservative top-level suggestions are emitted and no `arguments` candidate is
   produced. Nested schemas and unions such as `oneOf` are not guessed at.

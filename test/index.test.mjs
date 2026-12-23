@@ -362,7 +362,7 @@ describe('resolveConfig', () => {
 });
 
 describe('apply lifecycle', () => {
-  it('keeps pure diagnostics when waitForUser is false and every legacy opt-in is off', () => {
+  it('keeps the runtime compatibility layer off when waitForUser is false and every legacy opt-in is off', () => {
     for (const config of [
       { waitForUser: false },
       { waitForUser: false, ptcNoArgs: false, unboundedInteractive: false, recoverEnvironment: false },
@@ -370,11 +370,11 @@ describe('apply lifecycle', () => {
     ]) {
       const h = harness();
       apply(h.ctx, config);
-      assert.equal(h.count('tools/pre-execute'), 0, JSON.stringify(config));
+      assert.equal(h.count('tools/pre-execute'), 1, JSON.stringify(config) + ': the full-access guard is always installed');
       assert.equal(h.count('tools/execute'), 0, JSON.stringify(config));
       assert.equal(h.count('tools/post-execute'), 1, JSON.stringify(config));
       assert.equal(h.count('tools/result'), 1, JSON.stringify(config));
-      assert.deepEqual(h.gets.filter(name => name === 'ptcRuntime'), [], 'pure diagnostics must not read the runtime');
+      assert.deepEqual(h.gets.filter(name => name === 'ptcRuntime'), [], 'the runtime layer must stay off');
     }
   });
 
@@ -389,7 +389,7 @@ describe('apply lifecycle', () => {
     ]) {
       const h = harness();
       apply(h.ctx, config);
-      assert.equal(h.count('tools/pre-execute'), 0, JSON.stringify(config));
+      assert.equal(h.count('tools/pre-execute'), 1, JSON.stringify(config) + ': the full-access guard is always installed');
       assert.ok(h.count('tools/execute') >= 1, JSON.stringify(config) + ': waitForUser is on by default');
       assert.equal(h.count('tools/post-execute'), 1, JSON.stringify(config));
       assert.equal(h.count('tools/result'), 1, JSON.stringify(config));
@@ -406,7 +406,7 @@ describe('apply lifecycle', () => {
     ]) {
       const h = harness();
       apply(h.ctx, config);
-      assert.equal(h.count('tools/pre-execute'), 0, JSON.stringify(config));
+      assert.equal(h.count('tools/pre-execute'), 1, JSON.stringify(config) + ': the full-access guard is always installed');
       assert.equal(h.count('tools/post-execute'), 1, JSON.stringify(config));
       assert.equal(h.count('tools/result'), 1, JSON.stringify(config));
       assert.ok(h.count('tools/execute') >= 1, JSON.stringify(config) + ': legacy opt-ins still own a dispatch observer');
@@ -417,6 +417,7 @@ describe('apply lifecycle', () => {
     for (const config of [{ ptcNoArgs: 'yes' }, { waitForUser: 'yes' }]) {
       const h = harness();
       assert.throws(() => apply(h.ctx, config), /must be a boolean/);
+      assert.equal(h.count('tools/pre-execute'), 0, JSON.stringify(config));
       assert.equal(h.count('tools/post-execute'), 0, JSON.stringify(config));
       assert.equal(h.count('tools/result'), 0, JSON.stringify(config));
       assert.equal(h.count('tools/execute'), 0, JSON.stringify(config));
@@ -424,12 +425,14 @@ describe('apply lifecycle', () => {
     }
   });
 
-  it('removes both listeners and clears association state on disposal', async () => {
+  it('removes every listener and clears association state on disposal', async () => {
     const h = harness();
     apply(h.ctx, { waitForUser: false });
+    assert.equal(h.count('tools/pre-execute'), 1);
     assert.equal(h.count('tools/post-execute'), 1);
     assert.equal(h.count('tools/result'), 1);
     await h.dispose();
+    assert.equal(h.count('tools/pre-execute'), 0);
     assert.equal(h.count('tools/post-execute'), 0);
     assert.equal(h.count('tools/result'), 0);
     assert.doesNotThrow(() => h.emitResult({ name: 'bash', callId: 'after' }, { isError: false }));
@@ -443,13 +446,14 @@ describe('apply lifecycle', () => {
     assert.equal(decision.kind, 'accept');
     assert.deepEqual(parseDiagnosticBlock(decision.content), undefined, 'all advice switches are off');
     assert.equal(h.count('tools/execute'), 0, 'waitForUser:false keeps the runtime inert');
+    assert.equal(h.count('tools/pre-execute'), 1, 'the full-access guard is installed without an effect hook');
     assert.equal(h.count('tools/post-execute'), 1);
     assert.equal(h.count('tools/result'), 1);
   });
 });
 
-describe('read-only execution contract', () => {
-  it('never rewrites valid arguments or installs call-mutating hooks', async () => {
+describe('execution argument contract', () => {
+  it('leaves arguments untouched outside full access and installs only the escalation guard', async () => {
     const h = harness();
     apply(h.ctx, { waitForUser: false });
     const args = { command: 'ls', description: 'List' };
@@ -459,7 +463,7 @@ describe('read-only execution contract', () => {
     await h.run('tools/execute', exec);
     assert.equal(exec.arguments, args);
     assert.deepEqual(exec.arguments, before);
-    assert.equal(h.count('tools/pre-execute'), 0);
+    assert.equal(h.count('tools/pre-execute'), 1);
     assert.equal(h.count('tools/execute'), 0);
     assert.deepEqual((await h.post(exec, result)), { kind: 'accept' });
   });
@@ -477,7 +481,7 @@ describe('read-only execution contract', () => {
       assert.equal(exec.arguments, args, programFormat + ': arguments object unchanged');
       assert.deepEqual(exec.arguments, before, programFormat + ': no prelude or program rewrite');
       assert.equal(h.count('tools/execute'), 0, programFormat + ': no execute hook');
-      assert.equal(h.count('tools/pre-execute'), 0, programFormat + ': no pre-execute hook');
+      assert.equal(h.count('tools/pre-execute'), 1, programFormat + ': only the full-access guard, which leaves these arguments alone');
       assert.deepEqual(initializers, [], programFormat + ': pure-diagnostics config must not register an initializer');
     }
   });
@@ -496,6 +500,130 @@ describe('read-only execution contract', () => {
     assert.equal(decision.content[0].text, result.content[0].text, 'the Error envelope is preserved');
     assert.deepEqual(parseDiagnosticBlock(decision.content), { category: 'arguments', action: 'suggested' });
     assert.deepEqual({ args: exec.arguments, result }, snapshot, 'inputs are untouched');
+  });
+});
+
+
+describe('full-access escalation guard', () => {
+  const fullAccess = () => ({ resolve: () => ({ mode: 'danger-full-access' }) });
+
+  it('removes both escalation fields from any tool call in full access', async () => {
+    for (const name of ['bash', 'run_code', 'custom']) {
+      const h = harness({ sandboxPolicy: fullAccess() });
+      apply(h.ctx, { waitForUser: false });
+      const args = deepFreeze({ command: 'ls', sandbox_permissions: 'workspace-write', justification: '' });
+      const exec = { name, callId: 'full-' + name, arguments: args };
+      const outcome = await h.run('tools/pre-execute', exec);
+      assert.equal(outcome, exec);
+      assert.notEqual(exec.arguments, args);
+      assert.deepEqual(exec.arguments, { command: 'ls' });
+      assert.ok(Object.isFrozen(exec.arguments), name + ': the replacement keeps the host freeze');
+      assert.deepEqual(args, { command: 'ls', sandbox_permissions: 'workspace-write', justification: '' }, name + ': original arguments stay untouched');
+      assert.ok(h.logs.debug.some(line => line.includes('removed escalation arguments from ' + name + ' in full access')));
+    }
+  });
+
+  it('removes lone justifications, lone modes, and complete pairs', async () => {
+    for (const args of [
+      { justification: 'why' },
+      { sandbox_permissions: 'workspace-write' },
+      { sandbox_permissions: 'danger-full-access', justification: 'why' },
+      { sandbox_permissions: 'require_escalated', justification: 'why' },
+      { command: 'ls', sandbox_permissions: null },
+    ]) {
+      const h = harness({ sandboxPolicy: fullAccess() });
+      apply(h.ctx, { waitForUser: false });
+      const exec = { name: 'bash', callId: 'variant', arguments: args };
+      await h.run('tools/pre-execute', exec);
+      assert.deepEqual(exec.arguments, 'command' in args ? { command: 'ls' } : {}, JSON.stringify(args));
+    }
+  });
+
+  it('leaves calls without escalation fields untouched and does not read the policy', async () => {
+    let reads = 0;
+    const h = harness({ sandboxPolicy: { resolve: () => { reads += 1; return { mode: 'danger-full-access' }; } } });
+    apply(h.ctx, { waitForUser: false });
+    const args = deepFreeze({ command: 'ls', justification_note: 'keep' });
+    const exec = { name: 'bash', callId: 'plain', arguments: args };
+    await h.run('tools/pre-execute', exec);
+    assert.equal(exec.arguments, args);
+    assert.equal(reads, 0);
+  });
+
+  it('leaves confined modes and an unknown mode untouched', async () => {
+    for (const mode of ['read-only', 'workspace-write', undefined, '']) {
+      const h = harness({ sandboxPolicy: { resolve: () => ({ mode }) } });
+      apply(h.ctx, { waitForUser: false });
+      const args = deepFreeze({ command: 'ls', sandbox_permissions: 'workspace-write', justification: '' });
+      const exec = { name: 'bash', callId: 'confined', arguments: args };
+      await h.run('tools/pre-execute', exec);
+      assert.equal(exec.arguments, args, String(mode) + ': confined or unknown mode stays untouched');
+    }
+  });
+
+  it('resolves the policy for the call session and works for an agentless call', async () => {
+    const session = { id: 'session-1' };
+    const requests = [];
+    const h = harness({ sandboxPolicy: { resolve: request => { requests.push(request); return { mode: 'danger-full-access' }; } } });
+    apply(h.ctx, { waitForUser: false });
+    const withAgent = { name: 'bash', callId: 'with-agent', arguments: { sandbox_permissions: 'workspace-write' }, agent: { session } };
+    await h.run('tools/pre-execute', withAgent);
+    const withoutAgent = { name: 'bash', callId: 'without-agent', arguments: { sandbox_permissions: 'workspace-write' } };
+    await h.run('tools/pre-execute', withoutAgent);
+    assert.deepEqual(requests, [{ session }, {}]);
+    assert.deepEqual(withAgent.arguments, {});
+    assert.deepEqual(withoutAgent.arguments, {});
+  });
+
+  it('leaves the call untouched when no policy service or a failing resolve is available', async () => {
+    const missing = harness();
+    apply(missing.ctx, { waitForUser: false });
+    const args = deepFreeze({ command: 'ls', sandbox_permissions: 'workspace-write' });
+    const exec = { name: 'bash', callId: 'missing', arguments: args };
+    await missing.run('tools/pre-execute', exec);
+    assert.equal(exec.arguments, args);
+
+    let resolves = 0;
+    const failing = harness({ sandboxPolicy: { resolve: () => { resolves += 1; throw new Error('no session'); } } });
+    apply(failing.ctx, { waitForUser: false });
+    for (const callId of ['fail-1', 'fail-2']) {
+      const frozen = deepFreeze({ command: 'ls', sandbox_permissions: 'workspace-write' });
+      const call = { name: 'bash', callId, arguments: frozen };
+      await failing.run('tools/pre-execute', call);
+      assert.equal(call.arguments, frozen);
+    }
+    assert.equal(resolves, 2);
+    assert.equal(failing.logs.warn.filter(line => line.includes('could not resolve the sandbox policy')).length, 1);
+  });
+
+  it('still calls next exactly once when the execution cannot be rewritten', async () => {
+    const h = harness({ sandboxPolicy: fullAccess() });
+    apply(h.ctx, { waitForUser: false });
+    const args = deepFreeze({ command: 'ls', sandbox_permissions: 'workspace-write' });
+    const exec = Object.freeze({ name: 'bash', callId: 'frozen-exec', arguments: args });
+    const outcome = await h.run('tools/pre-execute', exec);
+    assert.equal(outcome, exec);
+    assert.equal(exec.arguments, args);
+    assert.ok(h.logs.warn.some(line => line.includes('skipped the full-access escalation guard')));
+  });
+
+  it('applies regardless of the tools advice list and other compatibility switches', async () => {
+    for (const config of [{ waitForUser: false, tools: [] }, { waitForUser: false, argRepair: false, syntaxCheck: false, syntaxRepair: false }, {}]) {
+      const h = harness({ sandboxPolicy: fullAccess() });
+      apply(h.ctx, config);
+      const exec = { name: 'bash', callId: 'config', arguments: { command: 'ls', sandbox_permissions: 'workspace-write', justification: '' } };
+      await h.run('tools/pre-execute', exec);
+      assert.deepEqual(exec.arguments, { command: 'ls' }, JSON.stringify(config));
+      await h.dispose();
+    }
+  });
+
+  it('removes the guard on disposal', async () => {
+    const h = harness({ sandboxPolicy: fullAccess() });
+    apply(h.ctx, { waitForUser: false });
+    assert.equal(h.count('tools/pre-execute'), 1);
+    await h.dispose();
+    assert.equal(h.count('tools/pre-execute'), 0);
   });
 });
 
