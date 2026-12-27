@@ -22,7 +22,9 @@ function createContext(runtime) {
     get(name) {
       state.gets.push(name);
       if (state.readError !== undefined) throw state.readError;
-      return name === 'ptcRuntime' ? state.runtime : undefined;
+      if (name === 'ptcRuntime') return state.runtime;
+      if (name === 'subagents') return state.subagents;
+      return undefined;
     },
     on(event, handler, options) {
       const entry = {
@@ -2143,7 +2145,7 @@ describe('waitForUser root-run integration', () => {
     await installed.dispose();
   });
 
-  it('keeps specs without a usable ask binding or finite deadline native', async () => {
+  it('keeps specs without a usable interactive binding or finite deadline native', async () => {
     const cases = [
       {
         label: 'no ask binding',
@@ -2769,5 +2771,140 @@ describe('waitForUser root-run integration', () => {
     assert.equal(specB.timeoutMs, 300);
     await aInstall.dispose();
     await bInstall.dispose();
+  });
+});
+
+describe('waitForUser wait_agent integration', () => {
+  const WAIT_PROGRAM = 'inspect(await tools.wait_agent({ timeout_ms: 60000 }))';
+
+  function waitAgentDefinition(results, waitMs) {
+    const calls = [];
+    const definition = {
+      name: 'wait_agent',
+      async execute(args, exec) {
+        calls.push({ args, exec });
+        await delay(waitMs);
+        return results[Math.min(calls.length - 1, results.length - 1)];
+      },
+    };
+    return { definition, calls };
+  }
+
+  it('re-enters wait_agent and pauses its run budget while a subagent is live', async () => {
+    const runtime = budgetRuntime();
+    const { ctx, state } = createContext(runtime);
+    const agent = { id: 'wait-root' };
+    const rootToken = Symbol('wait-root');
+    state.subagents = { capacityOf: () => ({ running: 1, limit: 16 }), rootOf: caller => caller };
+    const { definition, calls } = waitAgentDefinition([
+      { timedOut: true }, { timedOut: true }, { timedOut: false },
+    ], 70);
+    const originalExecute = definition.execute;
+    let spec;
+    let waitResult;
+    let abortedDuringWait;
+    let resumed;
+    runtime.run = async function (resolved) {
+      spec = resolved;
+      const child = {
+        name: 'wait_agent', token: Symbol('wait-child'), parent: { token: rootToken },
+        agent, definition,
+      };
+      waitResult = await dispatch(state, child, () => definition.execute({ timeout_ms: 60000 }, child));
+      abortedDuringWait = resolved.signal.aborted === true;
+      resumed = await Promise.race([
+        waitForAbort(resolved.signal).then(() => true),
+        delay(500).then(() => false),
+      ]);
+      return { output: [] };
+    };
+    const installed = installRuntime(ctx, { waitForUser: true });
+    await dispatch(state, rootExec(agent, { token: rootToken, arguments: { code: WAIT_PROGRAM } }), async () => {
+      await runtime.run(runtime.resolve(hostRunCodeRequest(WAIT_PROGRAM, { owner: agent, timeoutMs: 80 })));
+      return { isError: false };
+    });
+    assert.deepEqual(waitResult, { timedOut: false });
+    assert.equal(calls.length, 3, 'the official wait is re-entered until new input arrives');
+    assert.equal(spec.timeoutMs, null, 'the waitForUser copy owns a pausable clock');
+    assert.equal(abortedDuringWait, false, 'the budget must stay paused across all timed-out attempts');
+    assert.notEqual(definition.execute, originalExecute, 'the definition is wrapped while the plugin is active');
+    assert.equal(resumed, true, 'the budget resumes after the wait settles');
+    await installed.dispose();
+    assert.equal(definition.execute, originalExecute, 'disposing restores the wrapped definition');
+  });
+
+  it('leaves wait_agent on its official timeout when waitForUser is false', async () => {
+    const runtime = observedRuntime();
+    const { ctx, state } = createContext(runtime);
+    const installed = installRuntime(ctx, { waitForUser: false, recoverEnvironment: true });
+    const agent = { id: 'official-wait-agent' };
+    const rootToken = Symbol('official-wait-root');
+    state.subagents = { capacityOf: () => ({ running: 1, limit: 16 }), rootOf: caller => caller };
+    const { definition, calls } = waitAgentDefinition([{ timedOut: true }, { timedOut: false }], 0);
+    const originalExecute = definition.execute;
+    let spec;
+    let waitResult;
+    runtime.run = async function (resolved) {
+      spec = resolved;
+      const child = {
+        name: 'wait_agent', token: Symbol('official-child'), parent: { token: rootToken },
+        agent, definition,
+      };
+      waitResult = await dispatch(state, child, () => definition.execute({ timeout_ms: 60000 }, child));
+      return { output: [] };
+    };
+    await dispatch(state, rootExec(agent, { token: rootToken, arguments: { code: WAIT_PROGRAM } }), async () => {
+      await runtime.run(runtime.resolve(hostRunCodeRequest(WAIT_PROGRAM, { owner: agent, timeoutMs: 300 })));
+      return { isError: false };
+    });
+    assert.deepEqual(waitResult, { timedOut: true });
+    assert.equal(calls.length, 1);
+    assert.equal(definition.execute, originalExecute);
+    assert.equal(spec.timeoutMs, 300);
+    await installed.dispose();
+  });
+
+  it('qualifies a pausable clock from a wait_agent binding without ask_user_question', async () => {
+    const runtime = budgetRuntime();
+    const { ctx, state } = createContext(runtime);
+    const agent = { id: 'wait-only-agent' };
+    const rootToken = Symbol('wait-only-root');
+    state.subagents = { capacityOf: () => ({ running: 1, limit: 16 }), rootOf: caller => caller };
+    const { definition, calls } = waitAgentDefinition([{ timedOut: true }, { timedOut: false }], 70);
+    let spec;
+    let resolvedSpec;
+    let waitResult;
+    runtime.run = async function (resolved) {
+      resolvedSpec = resolved;
+      const child = {
+        name: 'wait_agent', token: Symbol('wait-only-child'), parent: { token: rootToken },
+        agent, definition,
+      };
+      waitResult = await dispatch(state, child, () => definition.execute({ timeout_ms: 60000 }, child));
+      return { output: [] };
+    };
+    const request = {
+      program: WAIT_PROGRAM,
+      bindings: [{
+        global: 'tools',
+        functions: { wait_agent: async () => ({ timedOut: true }) },
+        errorClass: { name: 'ToolCallError', memberNameProperty: 'toolName' },
+      }],
+      timeoutMs: 80,
+      stateOwner: agent,
+      discardCompletion: true,
+    };
+    const installed = installRuntime(ctx, { waitForUser: true });
+    await dispatch(state, rootExec(agent, { token: rootToken, arguments: { code: WAIT_PROGRAM } }), async () => {
+      spec = runtime.resolve(request);
+      await runtime.run(spec);
+      return { isError: false };
+    });
+    assert.deepEqual(waitResult, { timedOut: false });
+    assert.equal(calls.length, 2);
+    assert.equal(spec.timeoutMs, 80);
+    assert.equal(resolvedSpec.timeoutMs, null);
+    assert.equal(resolvedSpec.signal.aborted, false, 'the wait_agent-only run keeps its budget paused during the wait');
+    await installed.dispose();
   });
 });

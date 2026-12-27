@@ -33,7 +33,7 @@ function callRecord({ time, callId, name = 'read', arguments: args = '{}', seq =
 }
 
 function resultRecord({ time, callId, text = '', isError = true, code, content, extraData = {}, seq = 2, message: messageOverride, diagnostic }) {
-  // Default to the real 0.3.0-rc.4 createToolResultMessage shape: the id lives on
+  // Default to the real DSH 0.4.0-rc.1 createToolResultMessage shape: the id lives on
   // toolCallId and source.callId; legacy message.callId is used only by old fixtures.
   // A diagnostic fixture appends the plugin's final standalone text block.
   const baseContent = content === undefined ? [{ type: 'text', text }] : content;

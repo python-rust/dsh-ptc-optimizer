@@ -190,7 +190,7 @@ describe('qualification and untouched specs', () => {
     });
   });
 
-  it('passes through specs without one reliable ask_user_question binding', () => {
+  it('passes through specs without one reliable ask_user_question or wait_agent binding', () => {
     const base = { program: ASK_PROGRAM, cwd: '/workspace', timeoutMs: 1000 };
     assertPassThrough('no bindings property', { ...base });
     assertPassThrough('empty bindings', { ...base, bindings: [] });
@@ -495,6 +495,42 @@ describe('qualification and untouched specs', () => {
     assert.notEqual(copy.bindings[0].functions, functions);
     assert.notEqual(copy.bindings[0].functions.ask_user_question, originalAsk);
     assert.equal(copy.bindings[0].functions.bash, bash);
+  });
+
+  it('qualifies a wait_agent binding when ask_user_question is absent and pauses on its call', async () => {
+    await withVirtualClock(async () => {
+      let settle;
+      let copy;
+      let invocations = 0;
+      const spec = {
+        program: 'await tools.wait_agent({ timeout_ms: 1000 })',
+        cwd: '/workspace',
+        bindings: [{ global: 'tools', functions: { wait_agent: () => new Promise(resolve => { settle = resolve; }) } }],
+        timeoutMs: 1000,
+      };
+      const runPromise = runWithQuestionWait(spec, (next) => {
+        invocations += 1;
+        copy = next;
+        return new Promise((resolve) => {
+          next.signal.addEventListener('abort', () => resolve({ error: { kind: 'abort', message: 'stopped' } }));
+        });
+      });
+      mock.timers.tick(500);
+      const pending = copy.bindings[0].functions.wait_agent({ timeout_ms: 1000 });
+      mock.timers.tick(5000);
+      assert.equal(copy.signal.aborted, false, 'a wait_agent binding call must pause the budget');
+      settle({ timedOut: false });
+      assert.deepEqual(await pending, { timedOut: false });
+      mock.timers.tick(499);
+      assert.equal(copy.signal.aborted, false, 'the remaining budget resumes after the wait');
+      mock.timers.tick(1);
+      assert.equal(copy.signal.aborted, true);
+      assert.deepEqual(await runPromise, {
+        error: { kind: 'timeout', message: 'execution timed out during execution (1000ms)' },
+      });
+      assert.equal(invocations, 1);
+      assert.equal(spec.timeoutMs, 1000);
+    });
   });
 });
 

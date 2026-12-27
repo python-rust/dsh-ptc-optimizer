@@ -2,25 +2,28 @@
 # direct or outer failures. In a danger-full-access session it also removes
 # sandbox_permissions and justification from tool-call arguments before dispatch; no other
 # call, program, permission, or original resolved limit is rewritten. With no config,
-# waitForUser is on: for an eligible root run_code call
-# with a finite budget and a real ask_user_question binding, the execution budget pauses
-# during the actual ask_user_question tool dispatch, including its argument-validation
-# phase, and ends when that call settles. A request rejected in validation releases the
-# pause immediately. The same clock pauses while an approval requested by one of the
+# waitForUser is on: for an eligible root run_code call with a finite budget and a real
+# ask_user_question or wait_agent binding, the execution budget pauses during the actual
+# matching tool dispatch (ask_user_question includes its argument-validation phase) and
+# ends when that call settles. A program wait_agent call re-enters the official wait
+# after its timeout while another live subagent remains; native wait_agent calls keep
+# the official timeout. The observer wraps the shared wait_agent definition for those
+# program calls and restores it on dispose. A request rejected in validation releases
+# the pause immediately. The same clock pauses while an approval requested by one of the
 # program's own subcalls is pending (a widening sandbox_permissions retry, for example),
 # so a human decision is not charged to the program's budget. Queueing and ordinary
 # execution still count, and external cancellation during that dispatch still takes
-# effect immediately. The three legacy
-# compatibility switches stay off.
-# Setting waitForUser false and leaving those three off removes the runtime observer and
-# wrappers, but the full-access escalation guard and diagnostics remain.
+# effect immediately. The three legacy compatibility switches stay off.
+# Setting waitForUser false and leaving those three off removes the runtime observer,
+# the wait_agent wrapper, and the other wrappers, but the full-access escalation guard
+# and diagnostics remain.
 # Override the row from a profile patch to tune it (a matching override replaces the
 # whole config), for example:
 #
 #   - id: ptc-optimizer
 #     config:
 #       tools: [bash, run_code]
-#       waitForUser: false         # default true; on pauses from actual ask_user_question dispatch (including validation) until settlement; queueing counts
+#       waitForUser: false         # default true; on pauses for actual ask_user_question/wait_agent dispatch (question includes validation) until settlement; program wait_agent waits while a live subagent remains; queueing counts
 #       recoverEnvironment: true   # opt-in compatibility; default false
 - insert:
     - id: ptc-optimizer

@@ -1,7 +1,7 @@
 /**
  * Real-host integration tests for ask_user_question human waiting.
  *
- * The installed DSH 0.3 host packages are loaded through the optional
+ * The installed DSH 0.4 host packages are loaded through the optional
  * DSH_INSTALL_DIR anchor:
  *   - @deepseek-ai/dsh-tool-ask-user: the real legacy ask_user_question tool
  *   - @deepseek-ai/dsh-tool-registry-ptc: PtcToolRegistry
@@ -30,7 +30,7 @@ import { apply, resolveConfig } from '../lib/index.js';
 async function loadHost() {
   const installDir = process.env.DSH_INSTALL_DIR;
   if (typeof installDir !== 'string' || installDir.trim() === '') {
-    return { skip: 'DSH_INSTALL_DIR is not set; installed DSH 0.3 host packages are unavailable' };
+    return { skip: 'DSH_INSTALL_DIR is not set; installed DSH 0.4 host packages are unavailable' };
   }
   let entries;
   try {
@@ -42,7 +42,7 @@ async function loadHost() {
       askUser: resolver.resolve('@deepseek-ai/dsh-tool-ask-user'),
     };
   } catch (error) {
-    return { skip: 'installed DSH 0.3 host packages could not be resolved: ' + (error?.message ?? String(error)) };
+    return { skip: 'installed DSH 0.4 host packages could not be resolved: ' + (error?.message ?? String(error)) };
   }
   try {
     const [tools, pipeline, ptc, askUser] = await Promise.all([

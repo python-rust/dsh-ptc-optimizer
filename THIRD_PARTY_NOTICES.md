@@ -2,12 +2,12 @@
 
 ## dsh-ptc-noargs
 
-`lib/ptc-noargs.js` is a verbatim copy of `lib/prelude.js` from
+`lib/ptc-noargs.js` carries the scoped-repl prelude text from `lib/prelude.js` of
 [TLEWA/dsh-ptc-noargs](https://github.com/TLEWA/dsh-ptc-noargs) 0.2.1
-(npm `dsh-ptc-noargs@0.2.1`). The prelude texts, the `/* dsh-ptc-noargs */`
+(npm `dsh-ptc-noargs@0.2.1`). The scoped-repl prelude text, the `/* dsh-ptc-noargs */`
 marker, and the idempotence handles are kept byte-for-byte: they are load-bearing
-for both PTC program formats, and the shape was validated by that project against
-DSH 0.2.2-rc.x and 0.2.3-alpha.x.
+for the scoped-repl format that DSH 0.4 uses. The pre-0.4 function-body prelude is
+not carried because this plugin targets DSH 0.4 only.
 
 The local integration follows that project's at-most-once environment-initializer approach,
 adapted to this plugin's structure, logging prefix, and tests. It lives in
@@ -18,7 +18,7 @@ coordinator reference-counts the slot, attempts registration once per runtime pr
 keeps the returned disposer until the last enabling instance releases it or the provider is
 replaced. Unsupported runtimes and registration failures log a warning and skip. The plugin no
 longer prepends preludes to programs or uses an automatic `tools/execute` rewrite; the copied
-prelude texts remain in `lib/ptc-noargs.js` byte-for-byte.
+scoped-repl prelude text remains in `lib/ptc-noargs.js` byte-for-byte.
 
 MIT License — Copyright (c) 2026 TLEWA
 

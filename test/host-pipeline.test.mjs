@@ -1,7 +1,7 @@
 /**
  * Real-host, two-layer regression tests for dsh-ptc-optimizer.
  *
- * These tests use the installed official DSH 0.3 host packages through the
+ * These tests use the installed official DSH 0.4 host packages through the
  * optional DSH_INSTALL_DIR anchor:
  *   - @deepseek-ai/dsh-tool-registry-ptc: PtcToolRegistry
  *   - @deepseek-ai/dsh-tools/pipeline: ToolExecutionPipeline
@@ -42,7 +42,7 @@ test('plugin public entrypoints remain callable', () => {
 async function loadHost() {
   const installDir = process.env.DSH_INSTALL_DIR;
   if (typeof installDir !== 'string' || installDir.trim() === '') {
-    return { skip: 'DSH_INSTALL_DIR is not set; installed DSH 0.3 host packages are unavailable' };
+    return { skip: 'DSH_INSTALL_DIR is not set; installed DSH 0.4 host packages are unavailable' };
   }
   let entries;
   try {
@@ -54,7 +54,7 @@ async function loadHost() {
       ptc: resolver.resolve('@deepseek-ai/dsh-tool-registry-ptc'),
     };
   } catch (error) {
-    return { skip: 'installed DSH 0.3 host packages could not be resolved: ' + (error?.message ?? String(error)) };
+    return { skip: 'installed DSH 0.4 host packages could not be resolved: ' + (error?.message ?? String(error)) };
   }
   try {
     const manifest = JSON.parse(readFileSync(entries.manifest, 'utf8'));
@@ -242,11 +242,12 @@ if (host.skip !== undefined) {
     return { runtime, calls };
   }
 
-  function createContext(runtime, { workingDirectory = false, sandboxPolicy } = {}) {
+  function createContext(runtime, { workingDirectory = false, sandboxPolicy, subagents } = {}) {
     const listeners = new Map();
     const services = new Map([['ptcRuntime', runtime]]);
     if (workingDirectory) services.set('workingDirectory', { ensure: async () => '/virtual/ptc-workspace' });
     if (sandboxPolicy !== undefined) services.set('sandboxPolicy', sandboxPolicy);
+    if (subagents !== undefined) services.set('subagents', subagents);
     const observed = { postDecisions: [], warnings: [] };
     const activeHooks = event => (listeners.get(event) ?? []).filter(hook => !hook.removed);
     const on = (event, listener, options) => {
@@ -335,9 +336,12 @@ if (host.skip !== undefined) {
     extraArgs,
     sandboxPolicy,
     runtimeSandboxMode,
+    tools = [],
+    subagents,
+    registryConfig,
   }) {
     const { runtime, calls } = makeRuntime({ retainsState, sandboxMode: runtimeSandboxMode });
-    const { ctx, observed } = createContext(runtime, { workingDirectory: agent, sandboxPolicy });
+    const { ctx, observed } = createContext(runtime, { workingDirectory: agent, sandboxPolicy, subagents });
     const results = [];
     ctx.on('tools/result', (exec, result) => {
       results.push({ parent: exec.parent, exec, result });
@@ -354,9 +358,10 @@ if (host.skip !== undefined) {
     const registry = new PtcToolRegistry(ctx, {
       name: 'run_code',
       runtime,
-      config: { maxSubCallsPerMinute: 120, maxParallelSubCalls: 4 },
+      config: { maxSubCallsPerMinute: 120, maxParallelSubCalls: 4, ...(registryConfig ?? {}) },
     });
     registry.register(echo);
+    for (const tool of tools) registry.register(tool);
     const pipeline = new ToolExecutionPipeline(ctx, {
       get: name => (name === 'run_code' ? registry.get(name) : undefined),
     });
@@ -399,7 +404,7 @@ if (host.skip !== undefined) {
   };
 
   test('host modules are the installed official DSH registry and pipeline', async () => {
-    assert.match(version, /^0\.3\./);
+    assert.match(version, /^0\.4\./);
     const baseline = await runScenario({ code: SUCCESS_CODE, installPlugin: false });
     assert.equal(baseline.result.isError, false);
     assert.equal(baseline.result.content[0].text, 'echo:ok');
@@ -634,5 +639,60 @@ if (host.skip !== undefined) {
     assert.equal(guarded.result.isError, false);
     assert.equal(guarded.result.content[0].text, 'echo:ok');
     assert.deepEqual(guarded.exec.arguments, { code: SUCCESS_CODE, description: 'integration test' });
+  });
+  test('wait_agent retries past its timeout and pauses the run_code budget while a subagent is live', async () => {
+    const makeWaitAgent = () => {
+      const calls = [];
+      const tool = defineTool({
+        name: 'wait_agent',
+        description: 'Wait for next-step input in this integration test.',
+        parameters: { timeout_ms: { type: 'integer' } },
+        output: {
+          schema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: { timedOut: { type: 'boolean', required: true } },
+          },
+          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+        },
+        async execute(args, exec) {
+          calls.push({ args, agent: exec.agent, parent: exec.parent });
+          await new Promise(resolve => setTimeout(resolve, 60));
+          return { timedOut: calls.length < 3 };
+        },
+      });
+      return { tool, calls };
+    };
+    const subagents = {
+      capacityOf: caller => ({ running: 1, limit: 16 }),
+      rootOf: caller => caller,
+    };
+    const code = 'const result = await tools.wait_agent({ timeout_ms: 100 });\n'
+      + 'console.log(JSON.stringify(result));';
+    programs.set(code, async ({ invoke }) => {
+      const result = await invoke('wait_agent', { timeout_ms: 100 });
+      return { output: [{ type: 'text', text: JSON.stringify(result.value) }] };
+    });
+    const first = makeWaitAgent();
+    const run = await runScenario({
+      code, installPlugin: true, agent: true, extraArgs: { timeoutMs: 100 },
+      tools: [first.tool], subagents, registryConfig: { maxSubCallsPerMinute: 6000 },
+    });
+    assert.equal(run.result.isError, false, JSON.stringify(run.result.error));
+    assert.equal(run.result.content[0].text, '{"timedOut":false}');
+    assert.equal(first.calls.length, 3, 'a live subagent lets the official wait be re-entered after each timeout');
+    assert.equal(first.calls.every(call => call.parent !== undefined), true);
+    assert.equal(first.calls.every(call => call.agent === run.agent), true, 'the child call carries the live calling agent');
+    assert.equal(parseDiagnosticBlock(run.result.content), undefined);
+
+    const second = makeWaitAgent();
+    const native = await runScenario({
+      code, installPlugin: true, agent: true, extraArgs: { timeoutMs: 100 },
+      tools: [second.tool], subagents, registryConfig: { maxSubCallsPerMinute: 6000 },
+      config: { waitForUser: false },
+    });
+    assert.equal(native.result.isError, false, JSON.stringify(native.result.error));
+    assert.equal(native.result.content[0].text, '{"timedOut":true}');
+    assert.equal(second.calls.length, 1, 'waitForUser false keeps the official timeout');
   });
 }
