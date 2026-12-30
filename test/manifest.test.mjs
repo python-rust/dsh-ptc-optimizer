@@ -100,7 +100,7 @@ describe('display metadata', () => {
       assert.equal(isAbsolute(image), false, 'the detail image is relative');
       assert.equal(normalize(image).startsWith('..'), false, 'the detail image stays inside the package');
       assert.ok(existsSync(join(root, 'docs', image)), image + ' exists beside the detail document');
-      assertDrawing(join('docs', image), 640, 300);
+      assertDrawing(join('docs', image), 640, 360);
     }
   });
 
